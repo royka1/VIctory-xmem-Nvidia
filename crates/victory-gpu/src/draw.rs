@@ -181,6 +181,102 @@ const BAKE_SOURCE_COUNTS: usize = 9;
 static BAKE_SOURCES: [AtomicU64; BAKE_SOURCE_COUNTS] =
     [const { AtomicU64::new(0) }; BAKE_SOURCE_COUNTS];
 
+fn bake_sources_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BAKE_SOURCES_ONLY"))
+}
+
+const BAKE_READ_FAILED: u8 = 1;
+const BAKE_TRUNCATED: u8 = 2;
+const BAKE_SOURCE_OVERFLOW: u8 = 4;
+const BAKE_UNSUPPORTED_LAYOUT: u8 = 8;
+
+struct BakeDiscovery {
+    slots: Vec<u32>,
+    issues: u8,
+}
+
+fn bake_read_words(
+    address: u64,
+    len: u64,
+    words: &mut Vec<u32>,
+    read: impl FnOnce(u64, &mut [u8]) -> bool,
+) -> u8 {
+    const MOST_BYTES: u64 = 64 << 10;
+    let bounded = len.min(MOST_BYTES) & !3;
+    let mut issues = if bounded != len { BAKE_TRUNCATED } else { 0 };
+    if bounded == 0 || address.checked_add(bounded).is_none() {
+        return issues | BAKE_READ_FAILED;
+    }
+    let mut bytes = vec![0u8; bounded as usize];
+    if read(address, &mut bytes) {
+        words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+    } else {
+        issues |= BAKE_READ_FAILED;
+    }
+    issues
+}
+
+/// Keep the broad pass when there is no candidate set or its preparation
+/// couldn't account for every named source.
+fn bake_sources_ready(n: [u64; BAKE_SOURCE_COUNTS]) -> bool {
+    n[1] != 0 && n[8] == 0 && n[1] == n[2] + n[3] + n[4] + n[5] + n[7]
+}
+
+fn skip_bake_pass(issues: u8, prepared: Option<[u64; BAKE_SOURCE_COUNTS]>) -> bool {
+    issues == 0 && prepared.is_some_and(bake_sources_ready)
+}
+
+fn note_bake_fast_path(frame: u64, issues: u8, skipped: bool, candidates: usize, us: u64) {
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK: AtomicU64 = AtomicU64::new(0);
+    static PREP_US: AtomicU64 = AtomicU64::new(0);
+    (if skipped { &SKIPPED } else { &FALLBACK }).fetch_add(1, Ordering::Relaxed);
+    PREP_US.fetch_add(us, Ordering::Relaxed);
+    if (AT.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+        tracing::info!(
+            frame, issues, candidates, us, skipped,
+            skipped_passes = SKIPPED.load(Ordering::Relaxed),
+            fallback_passes = FALLBACK.load(Ordering::Relaxed),
+            total_preparation_us = PREP_US.load(Ordering::Relaxed),
+            due_at_last_queue_scan = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
+            "decoration bake source preparation"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bake_sources_only_requires_every_candidate_to_be_prepared() {
+    assert!(!bake_sources_ready([1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 0]));
+    assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 1, 1, 0]));
+    assert!(!bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 1]));
+    assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 0, 1, 0]));
+    let prepared = Some([1, 4, 1, 1, 0, 1, 0, 1, 0]);
+    assert!(skip_bake_pass(0, prepared));
+    assert!(!skip_bake_pass(0, None));
+    for issue in [BAKE_TRUNCATED, BAKE_READ_FAILED, BAKE_SOURCE_OVERFLOW, BAKE_UNSUPPORTED_LAYOUT] {
+        assert!(!skip_bake_pass(issue, prepared));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bake_discovery_reports_short_reads_and_candidate_overflow() {
+    let mut words = Vec::new();
+    assert_eq!(bake_read_words(8, 8, &mut words, |_, _| false), BAKE_READ_FAILED);
+    assert!(words.is_empty());
+    assert_eq!(bake_read_words(8, 65_540, &mut words, |_, b| b.len() == 65_536), BAKE_TRUNCATED);
+    assert_eq!(words.len(), 16_384);
+    assert_eq!(bake_read_words(8, 7, &mut words, |_, b| b.len() == 4), BAKE_TRUNCATED);
+    let (slots, overflow) = bake_candidates((1..=1025).collect(), |_| true);
+    assert!(overflow);
+    assert_eq!(slots.len(), 1024);
+    assert!(!bake_candidates((1..=1024).chain([1, 0]).collect(), |_| true).1);
+}
+
 /// The records of its decorations a bake reads ([`State::bake_sources`]),
 /// from the words of a constant buffer of its: the first and the end record
 /// at byte 0x78, if they make a range of at most 256 records.
@@ -196,14 +292,17 @@ fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
 /// The slot numbers among `words` (each once, in the order they come: the
 /// constants' first, at most 1,024): those not 0 that `names_texture` says
 /// hold a texture view.
-fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> Vec<u32> {
+fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> (Vec<u32>, bool) {
     const MOST_SOURCES: usize = 1024;
     let mut seen = std::collections::HashSet::new();
-    words
+    let mut slots: Vec<_> = words
         .into_iter()
         .filter(|&w| w != 0 && seen.insert(w) && names_texture(w))
-        .take(MOST_SOURCES)
-        .collect()
+        .take(MOST_SOURCES + 1)
+        .collect();
+    let overflow = slots.len() > MOST_SOURCES;
+    slots.truncate(MOST_SOURCES);
+    (slots, overflow)
 }
 
 /// Adds one bake's counts to [`BAKE_SOURCES`] and says them: every bake
@@ -288,14 +387,16 @@ static BUILDER_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
-static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
-    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(true), Ordering::Relaxed);
+    // The range histogram only feeds this module's INFO report. In normal
+    // play several recording threads can hit this lock thousands of times per frame.
+    if !tracing::event_enabled!(tracing::Level::INFO) {
+        return;
+    }
     let slot = match kind {
         2 => 1,
         10 => 2,
@@ -324,11 +425,11 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
-    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
-    if all == 0 {
+    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    if ranges.is_empty() {
         return;
     }
-    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let all: u64 = ranges.values().flatten().sum();
     let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
     by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
     let top: Vec<String> = by
@@ -347,7 +448,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     tracing::info!(
         "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
-        alone as f64 / frames,
+        all as f64 / frames,
         by.len(),
         top.join("; ")
     );
@@ -584,12 +685,91 @@ const HEAP_ROUND: u64 = 16;
 #[derive(Default)]
 struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 
+/// Each copy keeps the contributing slot intervals and their cached union.
+#[derive(Default)]
+struct CopySpan {
+    slots: std::collections::BTreeMap<u32, (u64, u64)>,
+    extent: Option<(u64, u64)>,
+}
+
+type CopyRange = (usize, u64, u64);
+
+#[derive(Default)]
+struct SpanIndex(crate::host::ByCopy<CopySpan>);
+
+impl SpanIndex {
+    fn replace(&mut self, slot: u32, old: Option<CopyRange>, new: Option<CopyRange>) -> bool {
+        if old == new {
+            return true;
+        }
+        if let Some((key, from, to)) = old {
+            let Some(copy) = self.0.get_mut(&key) else {
+                return false;
+            };
+            if copy.slots.remove(&slot) != Some((from, to)) {
+                return false;
+            }
+            copy.extent = None;
+            if copy.slots.is_empty() {
+                self.0.remove(&key);
+            }
+        }
+        if let Some((key, from, to)) = new {
+            let copy = self.0.entry(key).or_default();
+            if copy.slots.insert(slot, (from, to)).is_some() {
+                return false;
+            }
+            copy.extent = None;
+        }
+        true
+    }
+
+    /// Keep the first contributing slot's order, as in the original fold.
+    fn ordered(&mut self) -> Vec<(u32, CopyRange, usize)> {
+        let mut spans = Vec::with_capacity(self.0.len());
+        for (&key, copy) in &mut self.0 {
+            let Some((&first, _)) = copy.slots.first_key_value() else {
+                continue;
+            };
+            let (low, high) = *copy.extent.get_or_insert_with(|| {
+                copy.slots.values().fold((u64::MAX, 0), |(low, high), &(a, b)| {
+                    (low.min(a), high.max(b))
+                })
+            });
+            spans.push((first, (key, low, high), copy.slots.len()));
+        }
+        spans.sort_unstable_by_key(|s| s.0);
+        spans
+    }
+}
+
+type ShadowRange = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+fn remember_buffer_range(
+    ranges: &mut HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    spans: &mut Option<SpanIndex>,
+    slot: u32,
+    new: Option<ShadowRange>,
+) {
+    let identity = |(shadow, from, to): &ShadowRange| {
+        (std::sync::Arc::as_ptr(shadow) as usize, *from, *to)
+    };
+    if let Some(index) = spans {
+        let old = ranges.0.get(slot as usize).and_then(Option::as_ref);
+        if !index.replace(slot, old.map(identity), new.as_ref().map(identity)) {
+            *spans = None;
+        }
+    }
+    ranges.set(slot, new);
+}
+
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    spans: Option<SpanIndex>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
@@ -599,6 +779,7 @@ impl Default for BufferSweep {
         Self {
             passes: 0,
             ranges: HeapRanges(Vec::new()),
+            spans: crate::switch::on("VICTORY_HEAP_SPAN_INDEX").then(SpanIndex::default),
             unwatched: Default::default(),
         }
     }
@@ -633,7 +814,39 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, SpanIndex};
+
+    #[test]
+    fn copy_spans_match_a_full_fold_after_slot_churn() {
+        let mut index = SpanIndex::default();
+        let mut slots = [None; 384];
+        let mut random = 17u64;
+        for i in 0..8192 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let slot = (random as usize % slots.len()) as u32;
+            let start = (random >> 32) & 127;
+            let next = (random & 3 != 0).then_some((random as usize % 19, start, start + 1 + (random & 15)));
+            assert!(index.replace(slot, slots[slot as usize], next));
+            slots[slot as usize] = next;
+            if i % 16 != 0 {
+                continue;
+            }
+            let mut reference = std::collections::BTreeMap::<_, (u32, (_, u64, u64), usize)>::new();
+            for (slot, entry) in slots.iter().enumerate() {
+                if let Some((key, from, to)) = *entry {
+                    let entry = reference.entry(key).or_insert((slot as u32, (key, from, to), 0));
+                    entry.1.1 = entry.1.1.min(from);
+                    entry.1.2 = entry.1.2.max(to);
+                    entry.2 += 1;
+                }
+            }
+            let mut reference: Vec<_> = reference.into_values().collect();
+            reference.sort_unstable_by_key(|s| s.0);
+            assert_eq!(index.ordered(), reference);
+        }
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -855,17 +1068,26 @@ fn heap_buffer_pass(
     let BufferSweep {
         passes,
         ranges,
+        spans: indexed,
         unwatched,
     } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0;
+    let part = (*passes % HEAP_ROUND) as u32;
+    let parts_count = HEAP_ROUND as u32;
+    let mut revisited = (!all && indexed.is_some())
+        .then(|| vec![false; ranges.0.len().div_ceil(parts_count as usize)]);
     let slots = if all {
         ranges.0.clear();
+        if let Some(indexed) = indexed {
+            indexed.0.clear();
+        }
         host.buffer_slots()
     } else {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        if indexed.is_none() {
+            ranges.forget_part(part, parts_count);
+        }
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         slots.extend(changed);
         slots
@@ -943,7 +1165,21 @@ fn heap_buffer_pass(
             }
             range
         });
-        ranges.set(index, range);
+        if let Some(revisited) = &mut revisited
+            && index % parts_count == part
+            && let Some(slot) = revisited.get_mut((index / parts_count) as usize)
+        {
+            *slot = true;
+        }
+        remember_buffer_range(ranges, indexed, index, range);
+    }
+    if let Some(revisited) = revisited {
+        for (i, seen) in revisited.into_iter().enumerate() {
+            let slot = i as u32 * parts_count + part;
+            if !seen && ranges.0.get(slot as usize).is_some_and(Option::is_some) {
+                remember_buffer_range(ranges, indexed, slot, None);
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     let looked = crate::clock::Instant::now();
@@ -951,14 +1187,34 @@ fn heap_buffer_pass(
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         Default::default();
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans
-            .entry(key)
-            .or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+    if let Some(index) = indexed {
+        let valid = index.ordered().into_iter().all(|(slot, (key, from, to), members)| {
+            let Some((shadow, _, _)) = ranges.0.get(slot as usize).and_then(Option::as_ref) else {
+                return false;
+            };
+            if std::sync::Arc::as_ptr(shadow) as usize != key {
+                return false;
+            }
+            spans.insert(key, (shadow.clone(), from, to));
+            views += members as u32;
+            true
+        });
+        if !valid {
+            *indexed = None;
+            spans.clear();
+            views = 0;
+        }
+    }
+    if indexed.is_none() {
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans
+                .entry(key)
+                .or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
@@ -1095,6 +1351,7 @@ impl State {
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         crate::um::cpu_ask(address, 1, "recorded root CBV/SRV/UAV");
+        crate::um::heat(address, 4096);
         set(self.roots(compute), slot, Root::View(address));
     }
 
@@ -2425,7 +2682,7 @@ impl State {
                 );
                 continue;
             };
-            crate::um::lazy::want(table as usize, group.max_dword as usize * 4 + 32);
+            crate::um::lazy::want_by(table as usize, group.max_dword as usize * 4 + 32, crate::um::lazy::Want::Table);
             made.push((
                 group.slot,
                 self.scan(list, c, group, table, direct as u32, compute),
@@ -2487,6 +2744,26 @@ impl State {
             if words[0] != crate::descriptor::VIEW_TAG {
                 continue;
             }
+            if crate::um::heat_on()
+                && let Some(view) = crate::descriptor::view(at)
+                && let Some((start, len)) = crate::records::view_span(&view)
+            {
+                crate::um::heat(start, len);
+            }
+            if words[3] & BUFFER != 0
+                && crate::um::lazy::bind_ahead()
+                && let Some(view) = crate::descriptor::view(at)
+                && let Some((start, len)) = crate::records::view_span(&view)
+            {
+                crate::um::lazy::needed(start as usize, len as usize);
+            }
+            if words[3] & BUFFER != 0
+                && crate::um::lazy::lazy_views()
+                && let Some(view) = crate::descriptor::view(at)
+                && let Some((start, len)) = crate::records::view_span(&view)
+            {
+                crate::um::lazy::want_by(start as usize, len as usize, crate::um::lazy::Want::Described);
+            }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
                 let written = match kind {
                     Some(kind) => kind == ResourceType::Uav,
@@ -2513,7 +2790,6 @@ impl State {
             else {
                 continue;
             };
-            c.touch(slot);
             let record = u64::from(words[2]) << 32 | u64::from(words[1]);
             let fresh = c.host.quick_key(slot) != record;
             let known = self.ready.get(&record).copied();
@@ -2536,6 +2812,7 @@ impl State {
                 read_depth |= depth;
                 continue;
             }
+            c.touch(slot);
             self.counts[1] += 1;
             self.counts[if fresh {
                 2
@@ -2868,48 +3145,58 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
-    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
-        const MOST_BYTES: u64 = 64 << 10;
-        let read = |address: u64, len: u64, words: &mut Vec<u32>| {
-            let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
-            if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
-                words.extend(
-                    bytes
-                        .chunks_exact(4)
-                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
-                );
-            }
+    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> BakeDiscovery {
+        let read = |address, len, words: &mut Vec<u32>| {
+            bake_read_words(address, len, words, |at, bytes| {
+                crate::host::read_into(at as *const u8, bytes)
+            })
         };
         let roots = self.roots_ref(false);
         let entry = |slot: u8, dwords: u32| -> Option<View> {
             let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
             };
-            crate::descriptor::view(table + u64::from(dwords) * 4)
+            crate::descriptor::view(table.checked_add(u64::from(dwords) * 4)?)
         };
         let mut words = Vec::new();
+        let mut issues = 0;
         // (Vertex or mesh stage, then the pixel stage: the one that samples.)
         let last = p.stages.len().saturating_sub(1);
         for (i, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
+            if (i == last && !stage.shader.bake)
+                || (i != last && t.used.iter().any(|u| u.root == RootType::ResourceHeap))
+                || (i == last && t.used.iter().any(|u| u.root == RootType::Descriptor
+                    && matches!(u.kind, ResourceType::Cbv | ResourceType::Srv)))
+            {
+                issues |= BAKE_UNSUPPORTED_LAYOUT;
+            }
             // Constants first: they say which records the buffers' are.
             let mut range = None;
+            let mut cbvs = 0;
             for u in t
                 .used
                 .iter()
                 .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv)
             {
+                cbvs += 1;
                 let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords)
                 else {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
                     continue;
                 };
+                if i == last && u.slot != 1 {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
+                }
                 let from = words.len();
-                read(address, u64::from(size), &mut words);
+                issues |= read(address, u64::from(size), &mut words);
                 range = bake_record_range(&words[from..]).or(range);
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
                 if let Some(Root::Constants(constants)) = roots.get(usize::from(u.slot)) {
                     words.extend_from_slice(constants);
+                } else {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
                 }
             }
             // The pixel stage's buffers alone: a mesh stage's are vertices and
@@ -2917,33 +3204,53 @@ impl State {
             if i != last {
                 continue;
             }
+            let mut srvs = 0;
             for u in t
                 .used
                 .iter()
                 .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv)
             {
+                srvs += 1;
                 let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
                     .as_ref()
                     .and_then(crate::descriptor::host::buffer_range)
                 else {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
                     continue;
                 };
                 let stride = u64::from(u.stride);
+                if u.slot != 1 || stride != 304 {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
+                }
                 match range {
                     Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
                         let at = u64::from(first) * stride;
-                        read(address + at, u64::from(end - first) * stride, &mut words);
+                        if let Some(start) = address.checked_add(at) {
+                            issues |= read(start, u64::from(end - first) * stride, &mut words);
+                        } else {
+                            issues |= BAKE_READ_FAILED;
+                        }
                     }
-                    _ => read(address, len, &mut words),
+                    _ => {
+                        issues |= BAKE_UNSUPPORTED_LAYOUT;
+                        issues |= read(address, len, &mut words);
+                    }
                 }
             }
+            if cbvs != 1 || srvs != 1 || range.is_none() {
+                issues |= BAKE_UNSUPPORTED_LAYOUT;
+            }
         }
-        bake_candidates(words, |w| {
+        let (slots, overflow) = bake_candidates(words, |w| {
             heap.handle(w)
                 .and_then(crate::descriptor::view)
                 .as_ref()
                 .is_some_and(crate::descriptor::host::is_texture_view)
-        })
+        });
+        if overflow {
+            issues |= BAKE_SOURCE_OVERFLOW;
+        }
+        BakeDiscovery { slots, issues }
     }
 
     /// Before a draw of the title's bake: every slot it can pick a texture from
@@ -2962,20 +3269,20 @@ impl State {
     fn bring_bake_sources(
         &self,
         list: &HostList,
-        p: &HostPipeline,
+        slots: &[u32],
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-    ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
+    ) -> [u64; BAKE_SOURCE_COUNTS] {
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for &index in slots {
+            n[1] += 1;
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
             let Some(view) = crate::descriptor::view(handle) else {
                 continue;
             };
-            n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_deref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -2993,6 +3300,10 @@ impl State {
                     // texture either.
                     n[6] += 1;
                     continue;
+                }
+                if mapped < len {
+                    // Still prepare available bytes on the fallback path.
+                    n[8] += 1;
                 }
                 there = Some(mapped).filter(|&m| m >= len);
             }
@@ -3012,7 +3323,9 @@ impl State {
                     n[2] += 1;
                 } else {
                     n[5] += 1;
-                    let _ = host.mirror(index, handle, true);
+                    if host.mirror(index, handle, true).is_none() {
+                        n[8] += 1;
+                    }
                 }
                 continue;
             }
@@ -3051,7 +3364,7 @@ impl State {
                 n[8] += 1;
             }
         }
-        Some(n)
+        n
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -3097,6 +3410,22 @@ impl State {
             }
         });
         let began = crate::clock::Instant::now();
+        // Discover without touching host resources. Incomplete discovery
+        // keeps the broad pass first. A failed early preparation also
+        // keeps the broad pass, but its source work isn't repeated.
+        let discovery = (budget.is_some() && is_bake && bake_sources_only())
+            .then(|| self.bake_sources(p, heap));
+        let sources = if let Some(found) = &discovery && found.issues == 0 && !found.slots.is_empty() {
+            crate::texture::BAKING.set(true);
+            Some(self.bring_bake_sources(list, &found.slots, heap, host))
+        } else {
+            None
+        };
+        let skip = discovery.as_ref().is_some_and(|found| skip_bake_pass(found.issues, sources));
+        if let Some(found) = &discovery {
+            note_bake_fast_path(frame, found.issues, skip, found.slots.len(), began.elapsed().as_micros() as u64);
+        }
+        let budget = budget.filter(|_| !skip);
         crate::texture::BAKING.set(bake);
         if let Some(budget) = budget {
             let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -3120,7 +3449,12 @@ impl State {
         // Whatever the pass got to: the slots this very draw picks from are
         // what title memory holds.
         crate::texture::BAKING.set(is_bake);
-        if is_bake && let Some(n) = self.bring_bake_sources(list, p, heap, host) {
+        if is_bake {
+            let n = sources.unwrap_or_else(|| {
+                let found = discovery.filter(|found| found.issues == 0)
+                    .unwrap_or_else(|| self.bake_sources(p, heap));
+                self.bring_bake_sources(list, &found.slots, heap, host)
+            });
             note_bake_sources(frame, n);
         }
         crate::texture::BAKING.set(false);
@@ -4094,6 +4428,8 @@ impl State {
             .flatten();
         let threads = [x, y, z];
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        #[cfg(feature = "diagnostics")]
+        crate::host::rtstamps::sized(&p.name, u64::from(x) * u64::from(y) * u64::from(z), false);
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(
@@ -5315,6 +5651,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            crate::host::rtstamps::sized(&p.name, u64::from(max), true);
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

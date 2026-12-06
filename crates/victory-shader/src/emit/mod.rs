@@ -138,13 +138,15 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
+    RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
+    VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
+    record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
     set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };
 
@@ -188,6 +190,63 @@ pub(crate) fn builder_bounds() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Select uniform guest descriptors only when the scalar address is proven
+/// dispatch-uniform. The host translation cache keys on this experiment.
+pub fn uniform_guest_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PAGE_HEAT=1` (a measurement): every lookup of a guest page in the
+/// directory also notes the page, by the wave's first active lane, in a word
+/// a page after the fault notes and the probes' words ([`page_heat_base`]):
+/// which title memory the card reads. The host translation cache keys on it.
+pub fn page_heat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_PAGE_HEAT").is_some_and(|v| v == "1"))
+}
+
+/// The first word of the page heat ([`page_heat`]) in the faults' buffer.
+pub fn page_heat_base() -> u32 {
+    shader::MEMORY_FAULTS
+        + if loop_probe::tags() {
+            ray_probe::WORDS + loop_probe::WORDS + loop_probe::TAG_WORDS
+        } else if loop_probe::enabled() {
+            ray_probe::WORDS + loop_probe::WORDS
+        } else if ray_probe::enabled() {
+            ray_probe::WORDS
+        } else {
+            0
+        }
+}
+
+/// Group consecutive guest loads only where their page and guard are proven.
+pub fn cluster_guest_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLUSTER_GUEST_LOADS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
+}
+
+/// Share guest page-directory entries across proven in-page offsets.
+pub fn reuse_guest_pages() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REUSE_GUEST_PAGES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_REUSE_GUEST_PAGES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_REUSE_GUEST_PAGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRECTORY_LOADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -224,6 +283,15 @@ pub fn shader_opt() -> u32 {
 /// a wave size for every compute program (32, 64, the console's).
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
+/// [`shader_opt`] with the passes `VICTORY_SHADER_TUNE` adds for the program
+/// being translated ([`switches::tune`]).
+pub(crate) fn program_opt() -> u32 {
+    let tune = switches::tune();
+    shader_opt()
+        | if tune & 2 != 0 { bitcode::opt::WIDE } else { 0 }
+        | if tune & 4 != 0 { bitcode::opt::DOM_LOADS } else { 0 }
+}
+
 pub(crate) fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
@@ -1411,7 +1479,11 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(
+            parse_shader_opt(Some("191")),
+            usual | super::bitcode::opt::DOM_LOADS
+        );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

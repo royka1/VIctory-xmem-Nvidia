@@ -191,6 +191,13 @@ pub(crate) fn sections_with_consts(
     block: usize,
     pre_consts: &mut Option<HashMap<Value, u32>>,
 ) -> HashMap<usize, Section> {
+    // Two console lanes a thread: every lane branch is taken by the wave together, so a host
+    // wave's lanes are all there wherever the code is, the inactive ones included, and a host
+    // wave is a console wave. The section's steps run as they are (DPP, `v_permlanex16` and
+    // the lane reads on each copy); nothing is simulated.
+    if super::lower::two_lanes().is_some() {
+        return HashMap::new();
+    }
     let insts = &p.blocks[block].insts;
     let wave: u32 = if p.wave64 { 64 } else { 32 };
     let mut prev_vec: HashMap<Value, Vec<Sym>> = HashMap::new();

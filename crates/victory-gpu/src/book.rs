@@ -149,14 +149,29 @@ impl Book {
 
     /// The live entries that hold `at`, the one that starts last first.
     fn holders(&self, at: u64) -> Vec<&Entry> {
+        let holds = |e: &&Entry| at >= e.start && at - e.start < e.size;
         let from = at.saturating_sub(LONGEST);
-        self.by_start
+        let mut out: Vec<&Entry> = self
+            .by_start
             .range((from, 0)..=(at, u64::MAX))
             .rev()
             .filter_map(|((_, id), ())| self.live.get(id))
-            .filter(|e| at - e.start < e.size)
-            .take(8)
-            .collect()
+            .filter(holds)
+            .collect();
+        // Longer than `LONGEST` is in no window of `by_start`, which is why
+        // `alive` has always looked through `long` too.
+        // Identity, not start and size: two live entries can share both (a
+        // heap and a resource placed over all of it) and they are two holders.
+        for id in &self.long {
+            if let Some(e) = self.live.get(id).filter(holds)
+                && !out.iter().any(|o| std::ptr::eq(*o, e))
+            {
+                out.push(e);
+            }
+        }
+        out.sort_by_key(|e| std::cmp::Reverse(e.start));
+        out.truncate(8);
+        out
     }
 
     /// The live entry that starts last at or below `at`, and the next above.
@@ -922,5 +937,22 @@ mod tests {
         );
         b.remove(two, 3, 13);
         assert!(b.neighbours(u64::MAX - 1)[0].is_none() && b.by_object.is_empty());
+    }
+
+    /// 3 GiB so that it is in `long`, which is the only place a holder that
+    /// starts more than `LONGEST` below the fault is kept.
+    #[test]
+    fn the_holders_of_a_long_allocation_out_of_reach_of_by_start() {
+        let mut b = Book::default();
+        b.add(1, 0x7f00_0000_0000, 3 << 30, "a big block".into(), 5);
+        let at = 0x7f00_8000_1000;
+        assert!(at - 0x7f00_0000_0000 > LONGEST);
+        let held = b.holders(at);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].what, "a big block");
+        assert!(b.alive(at));
+        assert!(b.holders(0x7f00_0000_0000 + (3 << 30)).is_empty());
+        assert!(!b.alive(0x7f00_0000_0000 + (3 << 30)));
+        assert!(b.holders(0x1000).is_empty());
     }
 }

@@ -349,7 +349,7 @@ fn row(at: usize, view: Option<&View>) {
     let words = match view.map(|view| (kind(view), view)) {
         Some((Kind::Buffer, view)) => match range(view) {
             Some((start, len)) => {
-                crate::um::lazy::want(start as usize, len as usize);
+                crate::um::lazy::want_by(start as usize, len as usize, crate::um::lazy::Want::Row);
                 crate::um::cpu_pointer(start, len, "raw address in record");
                 [
                     start as u32,
@@ -415,6 +415,25 @@ pub(crate) fn expected(view: &View) -> Option<(u64, u64, u32, bool, bool)> {
         typed(view),
         start == 0 || len == 0 || covered(start, len),
     ))
+}
+
+/// The range a program reading `view` as raw bytes finds for its record in
+/// the table ([`row`]: the first byte's title address and the length), for
+/// the record to carry it (`victory_shader::emit::records_carry_ranges`).
+/// None for a constant buffer view, whose record names it whole, and for a
+/// view of no buffer (no bytes there either).
+pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
+    match kind(view) {
+        _ if matches!(view, View::Constant(..)) => None,
+        Kind::Buffer => {
+            range(view).map(|(start, len)| (start, len.min(u64::from(u32::MAX)) as u32))
+        }
+        Kind::Structure => Some((
+            crate::descriptor::host::view_address(view).unwrap_or(0),
+            u32::MAX,
+        )),
+        Kind::Texture | Kind::Other => None,
+    }
 }
 
 pub(crate) fn entry_made(i: u32, view: Option<&View>) {
@@ -662,6 +681,11 @@ fn typed(view: &View) -> bool {
     )
 }
 
+/// The title memory a buffer view reads, if one ([`range`]).
+pub(crate) fn view_span(view: &View) -> Option<(u64, u64)> {
+    range(view)
+}
+
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
         View::Constant(address, size) => Some((*address, u64::from(*size))),
@@ -715,7 +739,7 @@ pub(crate) fn describe(view: &View, i: u32, generation: u32) -> u32 {
                 && start != 0
                 && bytes != 0
             {
-                crate::um::lazy::want(start as usize, bytes as usize);
+                crate::um::lazy::want_by(start as usize, bytes as usize, crate::um::lazy::Want::Described);
                 if !covered(start, bytes) {
                     word |= UNCOVERED;
                 }
@@ -784,23 +808,28 @@ pub(crate) fn reached(handle: u64) -> bool {
 
 pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
     if let Some(cell) = heap.named.get(index as usize) {
-        told_at(canon(), cell, handle);
+        let (moved, stood) = told_at(canon(), cell, handle);
+        if moved != 0 {
+            STATS[MOVED].fetch_add(moved, Relaxed);
+        }
+        if stood != 0 {
+            STATS[STOOD].fetch_add(stood, Relaxed);
+        }
     }
 }
 
-fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
+fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
     let words = read(handle);
     let viewed = viewed(&words);
     if !viewed && cell.load(Relaxed) == 0 {
-        return;
+        return (0, 0);
     }
     let mut slot = 0;
     if viewed {
         let key = key_of(words[1], words[2]);
         slot = resolve(c, &words);
         if slot == cell.load(Relaxed) {
-            c.touch(slot);
-            return;
+            return (0, 0);
         }
         let mut tries = 0;
         while slot != 0 && !c.hold(slot, key) {
@@ -809,17 +838,20 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         }
     }
     let old = cell.swap(slot, AcqRel);
-    STATS[MOVED].fetch_add(1, Relaxed);
     if old != 0 {
         c.release(old);
     }
     if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
         c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
     }
-    if slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old)
-    {
-        STATS[STOOD].fetch_add(1, Relaxed);
-    }
+    let stood = u64::from(
+        slot != 0
+            && old != 0
+            && slot != old
+            && words[3] & BUFFER == 0
+            && c.host.stand_in(slot, old),
+    );
+    (1, stood)
 }
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
@@ -835,12 +867,181 @@ pub(crate) fn forgotten(i: u32, generation: u32) {
     }
 }
 
+/// `VICTORY_RECORDS_ON_CARD=1`: the card reads the records of the title's
+/// view heap whose stores are marked (renderer port 2) from a copy in its own
+/// memory, not over PCIe from the title's in RAM: shaders read a view's record
+/// before every view they use. The copy is brought up to date in every round
+/// from the slots told and the audit's ([`twin_records`]).
+fn records_on_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS_ON_CARD").is_some_and(|v| v == "1"))
+}
+
+/// The copy of the marked heap's records in the card's memory, once made:
+/// the heap's start, the copy (64 KiB pages inside the heap) and the
+/// write-watch asking after which it last took what the title wrote.
+type TwinOf = (u64, crate::um::Twin, u64);
+static TWIN: OnceLock<Mutex<Option<TwinOf>>> = OnceLock::new();
+
+/// Brings the copy up to date: every 4 KiB of the heap written since the
+/// last time, by the kernel's write watch (the title writes records with
+/// stores not patched to mark slots, as do we). Not write-watched (never so
+/// far): the whole copy, and a warning once.
+/// Since the last line: nanoseconds asking the write watch, comparing and
+/// sending; upkeeps; 4 KiB pieces looked at.
+static TWIN_TIME: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VICTORY_RECORDS_ON_CARD_EARLY=1`: the copy is also brought up to date in
+/// the rounds between submissions.
+fn twin_for_submissions_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS_ON_CARD_EARLY").is_none_or(|v| v != "1"))
+}
+
+/// `VICTORY_RECORDS_ON_CARD_PROBE=1`: the records a round finds changed that
+/// no mark told of, by the title instruction that last faulted writing their
+/// block, logged with the records line.
+fn probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS_ON_CARD_PROBE").is_some_and(|v| v == "1"))
+}
+
+static UNMARKED: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+static UNMARKED_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn keep_twin(t: &crate::um::Twin, taken: &mut u64, start: u64, runs: &[(u32, u32)]) {
+    const PART: usize = 4096;
+    let began = crate::clock::Instant::now();
+    let asked = crate::watch::writes(t.at, t.at + t.len, true);
+    TWIN_TIME[0].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    TWIN_TIME[2].fetch_add(1, Relaxed);
+    let began = crate::clock::Instant::now();
+    let _timed = Timed(began);
+    struct Timed(crate::clock::Instant);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            TWIN_TIME[1].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+    let Some((now, pages)) = asked else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("records: the view heap is not write-watched; its copy on the card is taken whole each round"));
+        t.copy(t.at, t.len);
+        t.sent();
+        return;
+    };
+    let since = *taken;
+    let fresh: Vec<(usize, u64)> = pages
+        .into_iter()
+        .filter(|&(_, asked)| asked > since)
+        .map(|(page, _)| (page, since))
+        .collect();
+    if !fresh.is_empty() {
+        let parts = crate::watch::parts_written(&fresh);
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        for (&(page, _), &bits) in fresh.iter().zip(&parts) {
+            let base = page * crate::watch::PAGE;
+            let mut k = 0;
+            while k < 16 {
+                if bits >> k & 1 == 0 {
+                    k += 1;
+                    continue;
+                }
+                let first = k;
+                while k < 16 && bits >> k & 1 != 0 {
+                    k += 1;
+                }
+                pieces.push((base + first * PART, (k - first) * PART));
+            }
+        }
+        TWIN_TIME[3].fetch_add(pieces.len() as u64, Relaxed);
+        if probe() {
+            let mut sorted: Vec<(u32, u32)> = runs.to_vec();
+            sorted.sort_unstable();
+            let marked = |slot: u32| {
+                let i = sorted.partition_point(|&(first, _)| first <= slot);
+                i > 0 && slot < sorted[i - 1].0 + sorted[i - 1].1
+            };
+            let mut changed = Vec::new();
+            for &(at, len) in &pieces {
+                t.changed(at, len, &mut changed);
+            }
+            let mut unmarked = UNMARKED.lock().unwrap_or_else(|e| e.into_inner());
+            let tally = unmarked.get_or_insert_with(Default::default);
+            UNMARKED_ALL[0].fetch_add(changed.len() as u64, Relaxed);
+            for at in changed {
+                let slot = ((at as u64 - start) / 32) as u32;
+                if !marked(slot) {
+                    UNMARKED_ALL[1].fetch_add(1, Relaxed);
+                    *tally.entry(crate::port_descriptors::writer_of(at as u64)).or_default() += 1;
+                }
+            }
+        }
+        const A_JOB: usize = 8;
+        crate::jobs::each_view(true, pieces.len().div_ceil(A_JOB), &|n| {
+            for &(at, len) in pieces.chunks(A_JOB).nth(n).unwrap_or_default() {
+                t.update(at, len);
+            }
+        });
+        t.sent();
+    }
+    *taken = now;
+    if std::env::var_os("VICTORY_RECORDS_ON_CARD_CHECK").is_some() {
+        static LOOKED: AtomicU64 = AtomicU64::new(0);
+        let at = crate::host::now_ms();
+        if at > LOOKED.load(Relaxed) + 5000 {
+            LOOKED.store(at, Relaxed);
+            let (n, some) = t.differ(8);
+            tracing::info!(n, ?some, "records: pieces where the card's copy and title memory differ after a round");
+        }
+    }
+}
+
+/// The heap at `start` (`count` records) is the marked one: its copy on the
+/// card, made the first time (a try only, once).
+fn twin_records(start: u64, count: u32) -> Option<std::sync::MutexGuard<'static, Option<TwinOf>>> {
+    if !records_on_card() || !crate::port_descriptors::adopted(start) {
+        return None;
+    }
+    let twin = TWIN.get_or_init(|| {
+        let k64 = 64u64 << 10;
+        let mut from = start.next_multiple_of(k64);
+        let mut to = (start + u64::from(count) * 32) / k64 * k64;
+        // `VICTORY_RECORDS_ON_CARD_RANGE=<start>+<len>` (hex): the copy covers
+        // this title memory instead, if it holds the heap's (the heap's
+        // reservation holds other memory the card reads).
+        if let Ok(v) = std::env::var("VICTORY_RECORDS_ON_CARD_RANGE")
+            && let Some((a, b)) = v.trim().split_once('+')
+            && let (Ok(a), Ok(b)) = (
+                u64::from_str_radix(a.trim_start_matches("0x"), 16),
+                u64::from_str_radix(b.trim_start_matches("0x"), 16),
+            )
+            && a <= from
+            && a + b >= to
+            && (a | b) % k64 == 0
+        {
+            (from, to) = (a, a + b);
+        }
+        let made = (to > from)
+            .then(|| crate::um::twin(from as usize, (to - from) as usize))
+            .flatten()
+            .map(|t| (start, t, 0));
+        if made.is_none() {
+            tracing::warn!("records: no copy of the view heap's records on the card; the card reads them from RAM");
+        }
+        Mutex::new(made)
+    });
+    let guard = twin.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|(s, _, _)| *s == start).then_some(guard)
+}
+
 pub(crate) fn round(required: bool) {
     let c = canon();
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
+        let twin = twin_records(start, count);
         let mut runs = crate::port_descriptors::take(start).unwrap_or_default();
         if required && count != 0 {
             let first = heap.audited.load(Relaxed) % count;
@@ -849,16 +1050,35 @@ pub(crate) fn round(required: bool) {
             runs.push((first, len));
             sweep += count.div_ceil(AUDIT) + 1;
         }
+        if let Some(mut guard) = twin
+            && let Some((_, t, taken)) = guard.as_mut()
+        {
+            // Only for a submission's round (`required`): the copy is read
+            // by submissions alone, and each asking of the write watch costs
+            // ~0.3 ms whatever it finds (11 rounds a frame, 3 ms).
+            if required || !twin_for_submissions_only() {
+                keep_twin(t, taken, start, &runs);
+            }
+        }
         all += runs.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
         const A_JOB: usize = 64;
         let cells: &[AtomicU32] = &heap.named;
         crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
+            let (mut moved, mut stood) = (0u64, 0u64);
             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
                 for index in first..(first + len).min(count) {
                     if let Some(cell) = cells.get(index as usize) {
-                        told_at(c, cell, start + u64::from(index) * 32);
+                        let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
+                        moved += m;
+                        stood += s;
                     }
                 }
+            }
+            if moved != 0 {
+                STATS[MOVED].fetch_add(moved, Relaxed);
+            }
+            if stood != 0 {
+                STATS[STOOD].fetch_add(stood, Relaxed);
             }
         });
     });
@@ -932,6 +1152,31 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
 }
 
 pub(crate) fn line(frames: f64) {
+    if records_on_card() {
+        let sent = crate::um::TWIN_BYTES.swap(0, Relaxed) as f64 / frames;
+        let t: Vec<f64> = TWIN_TIME.iter().map(|t| t.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "records on the card: {:.2} MB a frame sent to the copy; {:.0} upkeeps a frame, {:.2} ms asking the write watch, {:.2} ms comparing and sending {:.0} pieces of 4 KiB",
+            sent / 1048576.0, t[2], t[0] / 1e6, t[1] / 1e6, t[3]
+        );
+        if probe() {
+            let mut top: Vec<(usize, u64)> = UNMARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            top.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+            let top: Vec<String> = top.iter().take(12).map(|(rip, n)| format!("{rip:#x}:{n}")).collect();
+            tracing::info!(
+                "records on the card: {:.0} records a frame changed, {:.1} of them unmarked; by last faulting writer: {}",
+                UNMARKED_ALL[0].swap(0, Relaxed) as f64 / frames,
+                UNMARKED_ALL[1].swap(0, Relaxed) as f64 / frames,
+                top.join(" ")
+            );
+        }
+    }
     let s: Vec<f64> = STATS
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)

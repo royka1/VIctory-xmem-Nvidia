@@ -236,6 +236,16 @@ pub(crate) fn faulted(at: usize, rip: usize) {
     }
 }
 
+/// The title's instruction that last faulted writing the 64 KiB block of the
+/// marked heap at `at` (0: none seen).
+pub(crate) fn writer_of(at: u64) -> usize {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    adopted
+        .as_ref()
+        .and_then(|a| a.writers.get((at.wrapping_sub(a.start) >> 16) as usize))
+        .map_or(0, |w| w.load(Relaxed))
+}
+
 /// The runtime's own `memcpy` and `memmove` ([`import`]).
 static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 

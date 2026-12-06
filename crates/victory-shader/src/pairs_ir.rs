@@ -14,6 +14,10 @@
 //! ([`relabel`]): their values are the high half's.
 //!
 //! - an operation across lanes asks each half and puts the answers together (`across`).
+//! - an image operation is each lane's own, as a buffer's: there twice.
+//! - a lane shuffle the ISA keeps inside a half of the wave (DPP rows and DPP8, `ds_swizzle`)
+//!   is there twice: thread t's two lanes sit at the same place in their halves, so each copy
+//!   shuffles its own half; the rows a DPP writes are the second copy's rows 2 and 3.
 //!
 //! What it cannot do exactly it refuses. Not done here: the thread ids of the second copy
 //! (program inputs, the lowering's).
@@ -42,10 +46,15 @@ fn refuse(inst: &Inst) -> ShaderError {
 }
 
 /// The 64-bit scalar operations made of two 32-bit ones, bit by bit.
-const BITWISE: [&str; 10] = [
+const BITWISE: [&str; 11] = [
     "s_and_b64", "s_or_b64", "s_xor_b64", "s_andn2_b64", "s_orn2_b64", "s_nand_b64", "s_nor_b64",
     "s_xnor_b64", "s_not_b64", "s_mov_b64",
+    // Whole quads: four lanes that are neighbours in one half (32 is a multiple of 4).
+    "s_wqm_b64",
 ];
+
+/// The 64-bit scalar operations that choose by SCC and leave it as it is: two 32-bit ones.
+const CHOSEN: [&str; 1] = ["s_cselect_b64"];
 
 /// Operand `op` of a 64-bit scalar operation, as its low or high 32 bits.
 fn half(op: &Operand, high: bool) -> Option<Operand> {
@@ -135,6 +144,10 @@ fn second_fields(fields: &mut Fields, wide: &Fields, vgprs: u16) -> Option<()> {
     };
     match (fields, wide) {
         (Fields::Valu(v), Fields::Valu(w)) => {
+            // The second copy's lanes are rows 2 and 3 of the console wave.
+            if let Some(gfx10::Dpp::Row { row_mask, .. }) = &mut v.dpp {
+                *row_mask = *row_mask >> 2 | 0xC;
+            }
             for (n, w) in v.src.iter_mut().zip(&w.src) {
                 let m = is_mask(n, w);
                 second(n, vgprs, m)?;
@@ -160,6 +173,11 @@ fn second_fields(fields: &mut Fields, wide: &Fields, vgprs: u16) -> Option<()> {
                 second(op, vgprs, false)?;
             }
         }
+        (Fields::Image { data, addr, .. }, _) => {
+            for op in std::iter::once(data).chain(addr) {
+                second(op, vgprs, false)?;
+            }
+        }
         _ => return None,
     }
     Some(())
@@ -167,15 +185,20 @@ fn second_fields(fields: &mut Fields, wide: &Fields, vgprs: u16) -> Option<()> {
 
 /// Operations across the console wave's lanes: `out` gets what they are made of, and the
 /// places in it of those under EXEC_HI are returned. `t`: four scalars the program does not
-/// use. `scc`: SCC is still wanted after `i`. `None`: refused.
+/// use, `keep` a fifth. `scc`: SCC is still wanted after `i`; where the parts use SCC for
+/// their own questions it is kept in `keep` (1 or 0) and asked back after them. `None`:
+/// refused.
 ///
 /// - `v_readfirstlane`: each half's first lane in EXEC; the low half's if it has one, else
 ///   the high half's if it has one, else lane 0, as the console reads with EXEC empty.
-/// - `v_readlane` of a constant lane: lanes 32 to 63 are the second copy's.
+/// - `v_readlane` of a constant lane: lanes 32 to 63 are the second copy's. Of a lane in a
+///   scalar: both copies' lane (the scalar's low five bits), and the second's with bit 5 set.
 /// - `v_mbcnt_lo/hi`: the first copy's lanes lie below 32 and the second's above, where all
 ///   of the low half is below them.
 /// - `s_bcnt1_i32_b64`: both halves' counts.
-fn across(i: &Inst, vgprs: u16, t: [u8; 4], scc: bool, out: &mut Vec<Inst>) -> Option<Vec<usize>> {
+/// - `s_ff1_i32_b64`: the low half's first bit if it has one, else the high half's and 32,
+///   else -1, as the console's.
+fn across(i: &Inst, vgprs: u16, t: [u8; 4], keep: u8, scc: bool, out: &mut Vec<Inst>) -> Option<Vec<usize>> {
     let m = &i.machine;
     let plain = |v: &Valu| {
         (v.neg, v.abs, v.neg_hi, v.opsel, v.opsel_hi, v.omod, v.clamp) == (0, 0, 0, 0, 0, 0, false)
@@ -184,16 +207,32 @@ fn across(i: &Inst, vgprs: u16, t: [u8; 4], scc: bool, out: &mut Vec<Inst>) -> O
             && v.carry.is_none()
     };
     let [t0, t1, t2, _] = t.map(scalar);
+    // SCC into `keep` before parts that use it, and back out of it after them.
+    let save = |out: &mut Vec<Inst>| -> Option<()> {
+        if scc {
+            out.push(inst(m, Encoding::Sop2, "s_cselect_b32", scalar(keep), vec![Operand::Const(129), Operand::Const(128)])?);
+        }
+        Some(())
+    };
+    let restore = |out: &mut Vec<Inst>| -> Option<()> {
+        if scc {
+            let opcode = gfx10::opcode(Encoding::Sopc, "s_cmp_lg_u32")?;
+            let machine = Instruction::new(m.offset, Encoding::Sopc, opcode, m.words.clone());
+            out.push(made(machine, Fields::Sop { dst: None, src: vec![scalar(keep), Operand::Const(128)], imm: None }).ok()?);
+        }
+        Some(())
+    };
     let moved = |op: &Operand| {
         let mut op = op.clone();
         second(&mut op, vgprs, false).map(|()| op)
     };
     match (i.name(), &i.fields) {
-        ("v_readfirstlane_b32", Fields::Valu(v)) if plain(v) && !scc => {
+        ("v_readfirstlane_b32", Fields::Valu(v)) if plain(v) => {
             let (dst, src) = (v.dst.clone()?, v.src.first()?);
             if !matches!(src, Operand::Vector { .. }) || !matches!(dst, Operand::Scalar { .. }) {
                 return None;
             }
+            save(out)?;
             out.push(valu(m, Encoding::Vop1, "v_readfirstlane_b32", t0.clone(), vec![src.clone()])?);
             let mut high = valu(m, Encoding::Vop1, "v_readfirstlane_b32", t1.clone(), vec![moved(src)?])?;
             under_high(&mut high);
@@ -206,7 +245,26 @@ fn across(i: &Inst, vgprs: u16, t: [u8; 4], scc: bool, out: &mut Vec<Inst>) -> O
             out.push(pick(&t2, &t1, &t0)?);
             out.push(either(m, t[3], EXEC, EXEC)?);
             out.push(pick(&dst, &t0, &t2)?);
+            restore(out)?;
             Some(vec![at])
+        }
+        ("v_readlane_b32", Fields::Valu(v)) if plain(v) && matches!(&v.src[..], [Operand::Vector { .. }, Operand::Scalar { dwords: 1, .. }]) => {
+            let [src, lane @ Operand::Scalar { code, .. }] = &v.src[..] else { return None };
+            let dst = v.dst.clone()?;
+            if !matches!(dst, Operand::Scalar { dwords: 1, .. }) || *code >= EXEC {
+                return None;
+            }
+            save(out)?;
+            // (159 and 160 are the constants 31 and 32)
+            out.push(inst(m, Encoding::Sop2, "s_and_b32", t2.clone(), vec![lane.clone(), Operand::Const(159)])?);
+            for (to, from) in [(&t0, src.clone()), (&t1, moved(src)?)] {
+                let fields = Fields::Valu(Valu { dst: Some(to.clone()), src: vec![from, t2.clone()], ..v.clone() });
+                out.push(made(m.clone(), fields).ok()?);
+            }
+            out.push(inst(m, Encoding::Sop2, "s_and_b32", scalar(t[3]), vec![lane.clone(), Operand::Const(160)])?);
+            out.push(inst(m, Encoding::Sop2, "s_cselect_b32", dst, vec![t1, t0])?);
+            restore(out)?;
+            Some(vec![])
         }
         ("v_readlane_b32", Fields::Valu(v)) if plain(v) => {
             let [src @ Operand::Vector { .. }, Operand::Const(lane @ 128..=191)] = &v.src[..] else {
@@ -267,6 +325,40 @@ fn across(i: &Inst, vgprs: u16, t: [u8; 4], scc: bool, out: &mut Vec<Inst>) -> O
             out.push(made(machine, fields).ok()?);
             Some(vec![])
         }
+        // (SCC, which the console leaves alone, holds the questions here.)
+        ("s_ff1_i32_b64", Fields::Sop { dst: Some(dst), src, .. }) => {
+            let src = src.first()?;
+            if !matches!(dst, Operand::Scalar { dwords: 1, .. }) {
+                return None;
+            }
+            let (lo, hi) = (half(src, false)?, half(src, true)?);
+            let first = |dst: &Operand, of: &Operand| {
+                inst(m, Encoding::Sop1, "s_ff1_i32_b32", dst.clone(), vec![of.clone()])
+            };
+            let any = |of: &Operand| {
+                let opcode = gfx10::opcode(Encoding::Sopc, "s_cmp_lg_u32")?;
+                let machine = Instruction::new(m.offset, Encoding::Sopc, opcode, m.words.clone());
+                made(machine, Fields::Sop { dst: None, src: vec![of.clone(), Operand::Const(128)], imm: None }).ok()
+            };
+            let pick = |dst: &Operand, yes: &Operand, no: &Operand| {
+                inst(m, Encoding::Sop2, "s_cselect_b32", dst.clone(), vec![yes.clone(), no.clone()])
+            };
+            // The halves are read into temporaries first: the result may be one of them.
+            let t3 = scalar(t[3]);
+            save(out)?;
+            out.push(inst(m, Encoding::Sop1, "s_mov_b32", t0.clone(), vec![lo])?);
+            out.push(inst(m, Encoding::Sop1, "s_mov_b32", t1.clone(), vec![hi])?);
+            // t2: the high half's first bit and 32 (160 is the constant 32), or -1 (193)
+            out.push(first(&t2, &t1)?);
+            out.push(inst(m, Encoding::Sop2, "s_add_i32", t2.clone(), vec![t2.clone(), Operand::Const(160)])?);
+            out.push(any(&t1)?);
+            out.push(pick(&t2, &t2, &Operand::Const(193))?);
+            out.push(first(&t3, &t0)?);
+            out.push(any(&t0)?);
+            out.push(pick(dst, &t3, &t2)?);
+            restore(out)?;
+            Some(vec![])
+        }
         _ => None,
     }
 }
@@ -276,16 +368,30 @@ fn twice(i: &Inst) -> bool {
     let name = i.name();
     match &i.fields {
         Fields::Valu(v) => {
-            v.dpp.is_none()
-                && !name.contains("lane")
-                && !["v_mbcnt", "v_movrel", "v_swaprel", "v_perm", "v_interp"].iter().any(|n| name.starts_with(n))
+            // (DPP reads src0 from another lane of the row, or of the group of eight.)
+            // (`v_permlane16` and `v_permlanex16` pick lanes of this row or of the other row
+            // of the same half.)
+            (v.dpp.is_none() || matches!(v.src.first(), Some(Operand::Vector { .. })))
+                && (!name.contains("lane") || matches!(name, "v_permlane16_b32" | "v_permlanex16_b32"))
+                // (`v_perm_b32` moves bytes inside a lane.)
+                && (matches!(name, "v_perm_b32" | "v_permlane16_b32" | "v_permlanex16_b32")
+                    || !["v_mbcnt", "v_movrel", "v_swaprel", "v_perm", "v_interp"].iter().any(|n| name.starts_with(n)))
         }
         // (An atomic is each lane's own, the first copy's lanes before the second's.)
         Fields::Ds { gds: false, .. } => {
-            !["ds_append", "ds_consume", "ds_swizzle", "ds_nop", "ds_ordered", "ds_gws"].iter().any(|n| name.starts_with(n))
+            // (`ds_swizzle` shuffles inside each 32 lanes: each copy's own.)
+            !["ds_append", "ds_consume", "ds_nop", "ds_ordered", "ds_gws"].iter().any(|n| name.starts_with(n))
                 && !name.contains("permute")
         }
-        Fields::Buffer { lds: false, tfe: false, .. } => !name.contains("atomic"),
+        // (An atomic is each lane's own here too: every lane in EXEC adds, or takes, by itself.)
+        Fields::Buffer { lds: false, tfe: false, .. } => true,
+        // A load, a store or a sample with its level given (or level 0): the lane's own
+        // address and data, with no derivative taken from its neighbours.
+        Fields::Image { tfe: false, .. } => {
+            ["image_load", "image_store", "image_get_resinfo"].iter().any(|n| name.starts_with(n))
+                || ((name.starts_with("image_sample") || name.starts_with("image_gather4"))
+                    && (name.ends_with("_lz") || name.ends_with("_l") || name.contains("_lz_") || name.contains("_l_")))
+        }
         _ => false,
     }
 }
@@ -305,7 +411,7 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
         }
     }
     let mut free = (108..=123u8).chain(super::PARKED..=254).filter(|&c| !used[usize::from(c)]);
-    let (Some(a), Some(b), Some(c), Some(d)) = (free.next(), free.next(), free.next(), free.next()) else {
+    let (Some(a), Some(b), Some(c), Some(d), Some(keep)) = (free.next(), free.next(), free.next(), free.next(), free.next()) else {
         return Err(ShaderError::Unsupported { offset: 0, what: "no free scalars for two copies" });
     };
     let spare = [a, b, c, d];
@@ -329,7 +435,7 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
             let name = i.name();
             let scc_live = scc_after[n];
             let start = out.len();
-            if let Some(high) = across(&i, vgprs, spare, scc_live, &mut out) {
+            if let Some(high) = across(&i, vgprs, spare, keep, scc_live, &mut out) {
                 at.extend(high.into_iter().map(|n| (b, n)));
                 continue;
             }
@@ -337,8 +443,10 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
             match &i.fields {
                 Fields::Sop { dst, src, .. } if name.ends_with("_b64") => {
                     let narrow = format!("{}_b32", name.trim_end_matches("_b64"));
-                    let save = name.ends_with("_saveexec_b64");
-                    if !save && !BITWISE.contains(&name) {
+                    // (`s_andn2_wrexec` and its like write EXEC too, by themselves as a saveexec does)
+                    let save = name.ends_with("_saveexec_b64") || name.ends_with("_wrexec_b64");
+                    let chosen = CHOSEN.contains(&name);
+                    if !save && !chosen && !BITWISE.contains(&name) {
                         if lax(&i) {
                             out.push(i);
                             continue;
@@ -364,7 +472,7 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                         }
                         out.push(n);
                     }
-                    if name != "s_mov_b64" {
+                    if name != "s_mov_b64" && !chosen {
                         let (lo, hi) = match *dst {
                             _ if save => (EXEC, EXEC + 1),
                             Operand::Scalar { code, .. } if code != NULL => (code, code + 1),
@@ -374,8 +482,15 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                     }
                 }
                 Fields::Sopp { .. } if name.starts_with("s_cbranch_exec") || name.starts_with("s_cbranch_vcc") => {
-                    // SCC is the question's here: it must not be one the code still wants.
-                    if scc_live || !matches!(block.exit, Exit::Branch { .. }) {
+                    // SCC is the question's here: it must not be one the code still wants, unless it
+                    // already holds the same answer: the instruction before set it to "EXEC is not
+                    // empty" from both halves (a saveexec, or an EXEC write, split above), as the
+                    // console's saveexec leaves it, and the question asks that again.
+                    let same_answer = name.contains("exec")
+                        && out.last().is_some_and(|p| {
+                            p.name() == "s_or_b32" && p.read(Reg::S(EXEC)).is_some() && p.read(Reg::S(EXEC + 1)).is_some()
+                        });
+                    if (scc_live && !same_answer) || !matches!(block.exit, Exit::Branch { .. }) {
                         if lax(&i) {
                             out.push(i);
                             continue;
@@ -409,9 +524,13 @@ pub(super) fn split(blocks: &mut [Block], vgprs: u16) -> Result<Second, ShaderEr
                     out.push(i);
                 }
                 _ if twice(&i) => {
-                    let (narrow, wide) = (i.machine.fields(false), i.machine.fields(true));
+                    let (mut narrow, wide) = (i.machine.fields(false), i.machine.fields(true));
                     let mut high = narrow.clone();
                     second_fields(&mut high, &wide, vgprs).ok_or(no)?;
+                    // The first copy's lanes are rows 0 and 1.
+                    if let Fields::Valu(Valu { dpp: Some(gfx10::Dpp::Row { row_mask, .. }), .. }) = &mut narrow {
+                        *row_mask |= 0xC;
+                    }
                     out.push(made(i.machine.clone(), narrow)?);
                     let mut n = made(i.machine, high)?;
                     under_high(&mut n);
@@ -507,6 +626,101 @@ mod tests {
         assert!(st.wave_any[0].is_some());
         let guards = &st.guards[1];
         assert_ne!(guards[0], guards[1]);
+    }
+
+    /// s_cselect_b64 s[16:17], s[12:13], s[14:15]: each half chosen by the same SCC, which stays.
+    #[test]
+    fn a_mask_chosen_by_scc_is_chosen_half_by_half() {
+        let p = split_words(&[0x8590_0E0C, S_ENDPGM]).unwrap();
+        assert_eq!(names(&p, 0), ["s_mov_b32", "s_cselect_b32", "s_cselect_b32", "s_endpgm"]);
+        let [_, lo, hi, _] = &p.blocks[0].insts[..] else { panic!() };
+        assert!(lo.write(Reg::S(16)).is_some() && lo.read(Reg::S(12)).is_some() && lo.read(Reg::S(14)).is_some());
+        assert!(hi.write(Reg::S(17)).is_some() && hi.read(Reg::S(13)).is_some() && hi.read(Reg::S(15)).is_some());
+        assert_eq!(lo.read(Reg::Scc), hi.read(Reg::Scc));
+        assert!(lo.write(Reg::Scc).is_none() && hi.write(Reg::Scc).is_none());
+    }
+
+    /// s_wqm_b64 s[20:21], s[16:17]: whole quads of each half, SCC from both.
+    #[test]
+    fn whole_quads_are_taken_in_each_half() {
+        let p = split_words(&[0xBE94_0A10, S_ENDPGM]).unwrap();
+        assert_eq!(names(&p, 0), ["s_mov_b32", "s_wqm_b32", "s_wqm_b32", "s_or_b32", "s_endpgm"]);
+        let [_, lo, hi, both, _] = &p.blocks[0].insts[..] else { panic!() };
+        assert!(lo.write(Reg::S(20)).is_some() && lo.read(Reg::S(16)).is_some());
+        assert!(hi.write(Reg::S(21)).is_some() && hi.read(Reg::S(17)).is_some());
+        assert!(both.read(Reg::S(20)).is_some() && both.read(Reg::S(21)).is_some() && both.write(Reg::Scc).is_some());
+    }
+
+    /// s_ff1_i32_b64 s18, s[16:17]: the low half's first bit, else the high half's and 32, else -1.
+    #[test]
+    fn the_first_bit_of_a_mask_is_looked_for_in_the_low_half_first() {
+        let p = split_words(&[0xBE92_1410, S_ENDPGM]).unwrap();
+        assert_eq!(
+            names(&p, 0),
+            [
+                "s_mov_b32", "s_mov_b32", "s_mov_b32", "s_ff1_i32_b32", "s_add_i32", "s_cmp_lg_u32", "s_cselect_b32",
+                "s_ff1_i32_b32", "s_cmp_lg_u32", "s_cselect_b32", "s_endpgm",
+            ]
+        );
+        let insts = &p.blocks[0].insts;
+        assert!(insts[1].read(Reg::S(16)).is_some() && insts[2].read(Reg::S(17)).is_some());
+        assert!(insts[9].write(Reg::S(18)).is_some());
+        // nothing but the last instruction writes a register of the program's
+        assert!(insts[1..9].iter().all(|i| i.writes.iter().all(|w| !matches!(w.0, Reg::S(c) if c < 108))));
+    }
+
+    /// s_ff1_i32_b64 with SCC still wanted (s_cselect_b32 s0, s1, s2 after it): SCC is kept in
+    /// a scalar over the questions and asked back, so the later choice reads what it held.
+    #[test]
+    fn the_first_bit_is_looked_for_around_an_scc_still_wanted() {
+        let p = split_words(&[0xBE92_1410, 0x8500_0201, S_ENDPGM]).unwrap();
+        let n = names(&p, 0);
+        assert_eq!((n[1], n[n.len() - 3], n[n.len() - 2]), ("s_cselect_b32", "s_cmp_lg_u32", "s_cselect_b32"));
+        let insts = &p.blocks[0].insts;
+        let (kept, back, later) = (&insts[1], &insts[insts.len() - 3], &insts[insts.len() - 2]);
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = kept.fields else { panic!() };
+        assert!(back.read(Reg::S(code)).is_some());
+        assert_eq!(later.read(Reg::Scc), back.write(Reg::Scc));
+    }
+
+    /// v_cmp_gt_u32 vcc, 5, v0; s_and_saveexec_b64 s[2:3], vcc; s_cbranch_execz +1;
+    /// v_mov_b32 v1, 7; s_cselect_b32 s4, 1, 0; s_endpgm: SCC from the saveexec is still read after the
+    /// branch; the branch asks "EXEC not empty" again, the answer SCC already holds.
+    #[test]
+    fn an_exec_branch_keeps_the_saveexecs_scc() {
+        let p = split_words(&[0x7D88_0085, 0xBE82_246A, 0xBF88_0001, 0x7E02_0287, 0x8584_8081, S_ENDPGM]).unwrap();
+        let blocks: Vec<Vec<&str>> = (0..p.blocks.len()).map(|b| names(&p, b)).collect();
+        assert!(blocks.iter().flatten().any(|n| *n == "s_cselect_b32"), "{blocks:?}");
+        assert!(blocks[0].contains(&"s_cbranch_scc0"), "{blocks:?}");
+    }
+
+    /// v_cmp_gt_u32 vcc, 5, v0; s_cbranch_vccz +1; v_mov_b32 v1, 7; s_cselect_b32 s4, 1, 0: SCC from before
+    /// is still wanted and a VCC question would change it: refused.
+    #[test]
+    fn a_vcc_branch_over_a_wanted_scc_is_refused() {
+        let r = split_words(&[0xBF06_8180, 0x7D88_0085, 0xBF86_0001, 0x7E02_0287, 0x8584_8081, S_ENDPGM]);
+        assert!(matches!(r, Err(ShaderError::Unsupported { what: "s_cbranch_vccz", .. })), "{r:?}");
+    }
+
+    /// v_add_f64 v[2:3], v[4:5], v[2:3]: there twice, the second copy on v[10:11] and v[12:13] (8 VGPRs on).
+    #[test]
+    fn a_double_add_is_there_twice() {
+        let p = split_words(&[0xD564_0002, 0x0002_0504, S_ENDPGM]).unwrap();
+        assert_eq!(names(&p, 0), ["s_mov_b32", "v_add_f64", "v_add_f64", "s_endpgm"]);
+        assert!(p.blocks[0].insts[2].write(Reg::V(10)).is_some() && p.blocks[0].insts[2].read(Reg::V(12)).is_some());
+    }
+
+    /// image_load v2, v[0:1], s[24:31] dmask:0x1 dim:2D: there twice, the second copy with its
+    /// own address and data registers and the same image.
+    #[test]
+    fn an_image_load_is_there_twice() {
+        let p = split_words(&[0xF000_1108, 0x0006_0200, S_ENDPGM]).unwrap();
+        assert_eq!(names(&p, 0), ["s_mov_b32", "image_load", "image_load", "s_endpgm"]);
+        let [_, first, second, _] = &p.blocks[0].insts[..] else { panic!() };
+        assert!(first.write(Reg::V(2)).is_some() && first.read(Reg::V(0)).is_some() && first.read(Reg::V(1)).is_some());
+        assert!(second.write(Reg::V(10)).is_some() && second.read(Reg::V(8)).is_some() && second.read(Reg::V(9)).is_some());
+        assert!(first.read(Reg::S(24)).is_some() && second.read(Reg::S(24)).is_some());
+        assert_ne!(first.read(Reg::S(EXEC)), second.read(Reg::S(EXEC)));
     }
 
     /// `PAIRS_FILE=<container>`: the programs of a shader container, split.

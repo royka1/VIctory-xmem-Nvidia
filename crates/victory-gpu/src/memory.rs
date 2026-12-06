@@ -335,6 +335,11 @@ impl Memory {
             } else {
                 0
             };
+        let fault_words = if victory_shader::emit::page_heat() {
+            victory_shader::emit::page_heat_base() + MEMORY_PAGES
+        } else {
+            fault_words
+        };
         let (faults, data) = host.shared_buffer(u64::from(fault_words) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
@@ -486,7 +491,7 @@ impl Memory {
             let empty = unsafe { self.entry(other).read() } == 0;
             if empty && (other == page || self.direct(other)) {
                 fill(self.entry(other), n, within(other));
-                crate::um::lazy::want((other * PAGE) as usize, PAGE as usize);
+                crate::um::lazy::want_by((other * PAGE) as usize, PAGE as usize, crate::um::lazy::Want::Directory);
                 self.placed += 1;
             }
         }
@@ -510,7 +515,7 @@ impl Memory {
             placed += 1;
         }
         if placed != 0 {
-            crate::um::lazy::want(at as usize, len as usize);
+            crate::um::lazy::want_by(at as usize, len as usize, crate::um::lazy::Want::Directory);
             self.placed += placed;
             PLACED.store(true, std::sync::atomic::Ordering::Release);
             tracing::info!(
@@ -864,7 +869,12 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        // A page that is whole on the card is there by our own table: the
+        // kernel does not count it in the working set, and a byte of each of
+        // its 16 pages was read over the bus (56 us a call). That table knows
+        // whether the page is there, not what is in it: the header is read
+        // below, each time.
+        if !crate::texture::gpu_mapped((page * PAGE) as *const u8, PAGE as usize) {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
@@ -986,6 +996,9 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        if victory_shader::emit::page_heat() {
+            heat::look(self.faults.1);
+        }
         let mut pages = Vec::new();
         #[cfg(feature = "diagnostics")]
         let mut tagged: Vec<(u64, u32)> = Vec::new();
@@ -1386,6 +1399,9 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
 
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    // Shaders test the whole first dword for zero. A read-only entry
+    // must always carry a real slot in its low bits as well.
+    debug_assert!((n & !(MEMORY_READ_ONLY as usize)) < COPIES as usize);
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);
@@ -1895,6 +1911,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directory_flags_keep_presence_separate_from_write_access() {
+        let outcomes = |number: u32| {
+            let masked = number & !MEMORY_READ_ONLY;
+            let written = if number & MEMORY_READ_ONLY == 0 { masked } else { 0 };
+            assert_eq!(number != 0, masked != 0);
+            assert_eq!((number as i32).max(0) as u32, written);
+            (masked, written)
+        };
+        assert_eq!(outcomes(0), (0, 0));
+        for n in 0..COPIES as usize {
+            for readonly in [false, true] {
+                let mut entry = [0; 2];
+                if readonly {
+                    close(entry.as_mut_ptr(), n, 0x10000);
+                } else {
+                    fill(entry.as_mut_ptr(), n, 0x10000);
+                }
+                let index = n as u32 + 1;
+                assert_eq!(outcomes(entry[0]), (index, if readonly { 0 } else { index }));
+                assert_eq!(entry[1], 0x10000);
+            }
+        }
+    }
+
+    #[test]
     fn a_piece_takes_what_changed() {
         let mut title = [7u8; PIECE];
         let mut ours = vec![0u8; PIECE];
@@ -1917,5 +1958,118 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+}
+
+/// `VICTORY_PAGE_HEAT=1`: which title pages the shaders read through the
+/// directory, from the notes they leave (`victory_shader::emit::page_heat`).
+mod heat {
+    use std::sync::Mutex;
+    use victory_shader::emit::MEMORY_PAGES;
+
+    struct Seen {
+        at: Option<crate::clock::Instant>,
+        /// Looks so far, and per page in how many of them it was noted.
+        looks: u32,
+        times: Vec<u16>,
+        lines: u32,
+    }
+
+    static SEEN: Mutex<Seen> = Mutex::new(Seen { at: None, looks: 0, times: Vec::new(), lines: 0 });
+
+    /// Every two seconds: the pages noted since, taken and cleared.
+    pub(super) fn look(faults: *mut u32) {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.at.is_some_and(|at| at.elapsed().as_millis() < 2000) {
+            return;
+        }
+        seen.at = Some(crate::clock::Instant::now());
+        if seen.times.is_empty() {
+            seen.times = vec![0; MEMORY_PAGES as usize];
+        }
+        let base = victory_shader::emit::page_heat_base() as usize;
+        let (mut card, mut ram) = (0usize, 0usize);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut noted = vec![0u64; MEMORY_PAGES as usize / 64];
+        let mut by_shaders = 0usize;
+        for page in 1..MEMORY_PAGES as usize {
+            // SAFETY: inside the faults' mapping (sized for the heat); the
+            // card may be writing: a note missed now comes again.
+            let word = unsafe { faults.add(base + page) };
+            if unsafe { word.read_volatile() } == 0 {
+                continue;
+            }
+            unsafe { word.write_volatile(0) };
+            noted[page / 64] |= 1 << (page % 64);
+            by_shaders += 1;
+        }
+        crate::um::take_heat(|page| {
+            if page < MEMORY_PAGES as usize {
+                noted[page / 64] |= 1 << (page % 64);
+            }
+        });
+        let pages = noted.iter().enumerate().flat_map(|(i, &w)| {
+            (0..64).filter(move |b| w >> b & 1 != 0).map(move |b| i * 64 + b)
+        });
+        for page in pages {
+            let at = page << 16;
+            if crate::um::resident(at, 1 << 16) {
+                card += 1;
+                continue;
+            }
+            ram += 1;
+            seen.times[page] = seen.times[page].saturating_add(1);
+            match runs.last_mut() {
+                Some((first, n)) if *first + *n == page => *n += 1,
+                _ => runs.push((page, 1)),
+            }
+        }
+        seen.looks += 1;
+        runs.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let top: Vec<String> = runs
+            .iter()
+            .take(10)
+            .map(|&(first, n)| format!("{:#x}+{}KB", first << 16, n * 64))
+            .collect();
+        tracing::info!(
+            "page heat: in 2 s the card was given {card} pages on the card and {ram} in RAM ({} MB) in {} runs ({by_shaders} pages noted by shaders' lookups); longest: {}",
+            ram / 16,
+            runs.len(),
+            top.join(" ")
+        );
+        seen.lines += 1;
+        if seen.lines % 10 == 0 {
+            // How steadily RAM pages are read: pages by the share of looks
+            // they were noted in, and the steady ones' MB.
+            let looks = seen.looks;
+            let mut by = [0usize; 5];
+            let mut steady: Vec<(usize, usize)> = Vec::new();
+            for (page, &n) in seen.times.iter().enumerate() {
+                if n == 0 {
+                    continue;
+                }
+                let share = u32::from(n) * 4 / looks.max(1);
+                by[share.min(4) as usize] += 1;
+                if u32::from(n) * 10 >= looks * 8 {
+                    match steady.last_mut() {
+                        Some((first, len)) if *first + *len == page => *len += 1,
+                        _ => steady.push((page, 1)),
+                    }
+                }
+            }
+            let mb: Vec<String> = by.iter().map(|n| format!("{}", n / 16)).collect();
+            let total: usize = steady.iter().map(|r| r.1).sum();
+            let ranges: Vec<String> = steady
+                .iter()
+                .map(|&(first, n)| format!("{:#x}+{}", first << 16, n))
+                .collect();
+            tracing::info!(
+                "page heat over {looks} looks: RAM pages read in <25/25-50/50-75/75-100/100 % of them: {} MB; read in 80 % or more: {} MB in {} runs (start+pages): {}",
+                mb.join("/"),
+                total / 16,
+                steady.len(),
+                ranges.join(" ")
+            );
+        }
     }
 }

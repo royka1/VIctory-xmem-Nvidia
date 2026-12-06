@@ -37,6 +37,15 @@ const READ_WRITE: u32 = 3;
 const ALIAS_SPACE: u32 = 0x8000_0000;
 const HIDDEN: u32 = 0x4000_0000;
 const REVEAL: u32 = 0x2000_0000;
+/// Shown to the card at its mapping, before the card asked for it: under
+/// VICTORY_BIND_AHEAD=1 the layer binds it on a queue the title's submissions
+/// do not wait for (the layer ignores the bit otherwise).
+const MAP_AHEAD: u32 = 0x0800_0000;
+/// (VICTORY_BIND_AHEAD=1) The card is about to read the range: the layer's next
+/// submission waits for the early binds there.
+const NEEDED: u32 = 0x0400_0000;
+/// The layer's (`nvidia/um-layer`) "shown to the card only" ([`twin`]).
+const CARD_ONLY: u32 = 0x1000_0000;
 const STRIDE: usize = 2 << 30;
 const CHUNK: usize = 0xf000_0000;
 
@@ -367,7 +376,44 @@ pub(crate) fn covers(at: u64, len: u64) -> bool {
     (first..=last).all(|page| COVER[page / 64].load(Ordering::Acquire) & 1 << (page % 64) != 0)
 }
 
+/// `VICTORY_PAGE_HEAT=1`: title pages the host gave the card to read
+/// (buffers, views, root views) since [`take_heat`], a bit each.
+static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+
+pub(crate) fn heat_on() -> bool {
+    victory_shader::emit::page_heat()
+}
+
+/// The card is given `[at, at + len)` to read (64 MiB at most counted).
+pub(crate) fn heat(at: u64, len: u64) {
+    if !heat_on() || len == 0 || at < SPACE.0 as u64 || at >= SPACE.1 as u64 {
+        return;
+    }
+    let end = at.saturating_add(len.min(64 << 20)).min(SPACE.1 as u64);
+    for page in (at >> 16) as usize..=((end - 1) >> 16) as usize {
+        let bit = 1u64 << (page % 64);
+        if HEAT[page / 64].load(Ordering::Relaxed) & bit == 0 {
+            HEAT[page / 64].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The pages heated since the last call, each cleared.
+pub(crate) fn take_heat(mut each: impl FnMut(usize)) {
+    for (i, word) in HEAT.iter().enumerate() {
+        if word.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let mut bits = word.swap(0, Ordering::AcqRel);
+        while bits != 0 {
+            each(i * 64 + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+    }
+}
+
 pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
+    heat(at, len);
     if !covers(at, len) {
         return None;
     }
@@ -379,7 +425,7 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
     match MIRROR_GPU.get(chunk)?.load(Ordering::Acquire) {
         0 => None,
         gpu => {
-            lazy::want(at as usize, len as usize);
+            lazy::want_by(at as usize, len as usize, lazy::Want::GpuAt);
             Some(gpu + (at - base))
         }
     }
@@ -390,7 +436,7 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         return None;
     }
     let found = mirror_over(at, len)?;
-    lazy::want(at as usize, len as usize);
+    lazy::want_by(at as usize, len as usize, lazy::Want::Mirror);
     Some(found)
 }
 
@@ -435,6 +481,157 @@ pub(crate) fn mirrors() -> Vec<(usize, ID3D12Resource, u64)> {
             )
         })
         .collect()
+}
+
+/// A copy of title memory in the card's own memory that the card reads in
+/// its place, while the CPU keeps the title's ([`twin`]).
+pub(crate) struct Twin {
+    /// The title memory it stands for.
+    pub(crate) at: usize,
+    pub(crate) len: usize,
+    /// Where the CPU writes the copy (the driver's mapping of it).
+    window: usize,
+    /// What the copy holds, in RAM (cached: compared against the title's
+    /// without reading the card's memory over the bus), leaked.
+    shadow: usize,
+}
+
+impl Twin {
+    /// Brings `[at, at + len)` of the copy up to date from title memory
+    /// (what lies outside the copy is left). The caller knows the title
+    /// memory there is mapped.
+    pub(crate) fn copy(&self, at: usize, len: usize) {
+        let from = at.max(self.at);
+        let to = (at + len).min(self.at + self.len);
+        if from >= to {
+            return;
+        }
+        // SAFETY: both ranges inside their mappings (see above).
+        unsafe {
+            let shadow = (self.shadow + (from - self.at)) as *mut u8;
+            std::ptr::copy_nonoverlapping(from as *const u8, shadow, to - from);
+            std::ptr::copy_nonoverlapping(shadow, (self.window + (from - self.at)) as *mut u8, to - from);
+        }
+        TWIN_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
+    }
+
+    /// Diagnostics: the 32-byte pieces where the copy and title memory differ
+    /// now (at most `most` of their offsets), and how many there are.
+    pub(crate) fn differ(&self, most: usize) -> (usize, Vec<usize>) {
+        let mut n = 0;
+        let mut some = Vec::new();
+        let mut theirs = vec![0u8; 4 << 20];
+        let mut ours = vec![0u8; 4 << 20];
+        for from in (0..self.len).step_by(4 << 20) {
+            let len = (4 << 20).min(self.len - from);
+            crate::host::read_there((self.at + from) as *const u8, &mut theirs[..len]);
+            // SAFETY: the driver's mapping (slow reads over the bus).
+            unsafe {
+                std::ptr::copy_nonoverlapping((self.window + from) as *const u8, ours.as_mut_ptr(), len);
+            }
+            for (i, (a, b)) in theirs[..len].chunks(32).zip(ours[..len].chunks(32)).enumerate() {
+                if a != b {
+                    n += 1;
+                    if some.len() < most {
+                        some.push(from + i * 32);
+                    }
+                }
+            }
+        }
+        (n, some)
+    }
+
+    /// Brings `[at, at + len)` of the copy up to date by 32-byte pieces:
+    /// only those that differ from what the copy holds cross the bus. The
+    /// bytes sent. Disjoint ranges may be updated at once from several
+    /// threads.
+    pub(crate) fn update(&self, at: usize, len: usize) -> usize {
+        let from = at.max(self.at) & !31;
+        let to = (at + len).min(self.at + self.len);
+        let mut sent = 0;
+        let mut piece = from;
+        while piece < to {
+            let off = piece - self.at;
+            // SAFETY: inside the title's mapping, the shadow and the window
+            // (all `len` bytes); no other thread updates this piece.
+            unsafe {
+                let theirs = (piece as *const [u64; 4]).read_volatile();
+                let held = (self.shadow + off) as *mut [u64; 4];
+                if *held != theirs {
+                    *held = theirs;
+                    ((self.window + off) as *mut [u64; 4]).write_volatile(theirs);
+                    sent += 32;
+                }
+            }
+            piece += 32;
+        }
+        if sent != 0 {
+            TWIN_BYTES.fetch_add(sent as u64, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    /// The 32-byte pieces of `[at, at + len)` whose title bytes differ from
+    /// what the copy holds (before [`Self::update`]).
+    pub(crate) fn changed(&self, at: usize, len: usize, out: &mut Vec<usize>) {
+        let from = at.max(self.at) & !31;
+        let to = (at + len).min(self.at + self.len);
+        let mut piece = from;
+        while piece < to {
+            // SAFETY: as in `update`.
+            unsafe {
+                let theirs = (piece as *const [u64; 4]).read_volatile();
+                if *((self.shadow + (piece - self.at)) as *const [u64; 4]) != theirs {
+                    out.push(piece);
+                }
+            }
+            piece += 32;
+        }
+    }
+
+    /// After copies: they are out of the CPU's write-combining buffers.
+    pub(crate) fn sent(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+/// Bytes copied into twins ([`Twin::copy`]) since the start.
+pub(crate) static TWIN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A [`Twin`] of `[at, at + len)` (64 KiB pages, mapped by the title): the
+/// card's pages there are bound to a copy in its own memory, filled from
+/// title memory now, which the caller keeps up to date with [`Twin::copy`]
+/// for everything the CPU writes there. The card must not write there: what
+/// it wrote would stay in the copy. `None` (and nothing changed) if there is
+/// no room on the card or the layer cannot.
+pub(crate) fn twin(at: usize, len: usize) -> Option<Twin> {
+    if len == 0 || (at | len) & (K64 - 1) != 0 || !inside(at, len) {
+        return None;
+    }
+    let um = get()?;
+    let (memory, window) = um.card_memory(len as u64)?;
+    let shadow = Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr() as usize;
+    for from in (0..len).step_by(4 << 20) {
+        // SAFETY: both `len` bytes; the window was just written from title memory.
+        unsafe {
+            let into = std::slice::from_raw_parts_mut((shadow + from) as *mut u8, (from + (4 << 20)).min(len) - from);
+            crate::host::read_there((at + from) as *const u8, into);
+            std::ptr::copy_nonoverlapping(into.as_ptr(), (window + from) as *mut u8, into.len());
+        }
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if !um.show_as(memory, 0, len, at, CARD_ONLY) {
+        tracing::warn!(at = format_args!("{at:#x}"), mb = len >> 20, "unified memory: the layer shows no copy to the card alone (an older layer?)");
+        LIVE_VRAM.fetch_sub(len as u64, Ordering::Relaxed);
+        unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+        return None;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        kb = len >> 10,
+        "unified memory: the card reads a copy of this title memory in its own memory, kept up to date from the CPU's"
+    );
+    Some(Twin { at, len, window, shadow })
 }
 
 pub(crate) fn mirror_wanted() {

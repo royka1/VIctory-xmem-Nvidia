@@ -26,6 +26,8 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`DOM_LOADS`] extends this to raw SRV loads across dominated blocks when
+//!   every path from the first load is free of writes and barriers.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -60,14 +62,15 @@ pub(crate) const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub(crate) const WIDE: u32 = 64;
+/// Reuse raw SRV loads across blocks dominated by the original load, while
+/// every path preserves its memory. Opt in until replay timings are available.
+pub(crate) const DOM_LOADS: u32 = 128;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub(crate) const DEFAULT: u32 = ALL & !WIDE;
+/// The established passes. WIDE and DOM_LOADS can be compared separately.
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -89,17 +92,212 @@ pub(crate) struct Usage {
     pub atomic64: bool,
 }
 
-/// What makes two instructions without an effect the same value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
-    Bin(u8, V, V),
-    Cast(u8, Ty, V),
-    Cmp(u8, V, V),
-    Select(V, V, V),
-    Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
-    Load(V),
+const FUNC_GET_DIMENSIONS: u8 = 1;
+const FUNC_RAW_BUFFER_LOAD: u8 = 2;
+const FUNC_ANNOTATE_HANDLE: u8 = 4;
+
+/// FxHash's multiply-rotate step, matching `structure::Fx`.
+#[derive(Default)]
+struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Fx>>;
+
+#[inline]
+fn fx_mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+fn fx_val(h: u64, v: V) -> u64 {
+    let packed = match v {
+        V::Global(i) => u64::from(i),
+        V::Func(i) => (1u64 << 32) | u64::from(i),
+        V::Const(i) => (2u64 << 32) | u64::from(i),
+        V::Inst(i) => (3u64 << 32) | u64::from(i),
+    };
+    fx_mix(h, packed)
+}
+
+#[inline]
+fn slot_home(hash: u64, mask: usize) -> usize {
+    ((hash ^ (hash >> 32)) as usize) & mask
+}
+
+#[derive(Clone, Copy)]
+struct ExprSlot {
+    hash: u64,
+    inst: u32,
+    raw_srv: bool,
+    region: usize,
+}
+
+impl ExprSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        inst: u32::MAX,
+        raw_srv: false,
+        region: 0,
+    };
+}
+
+/// Power-of-two linear-probing expression table referencing `Module::insts`
+/// without cloning `Key`s or per-call operand `Vec`s.
+#[derive(Default)]
+struct ExprTable<const TRACK_USED: bool> {
+    slots: Vec<ExprSlot>,
+    len: usize,
+    used: Vec<u32>,
+}
+
+impl<const TRACK_USED: bool> ExprTable<TRACK_USED> {
+    fn reset_for_reuse(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        if TRACK_USED {
+            self.clear_fast();
+        } else {
+            self.slots.fill(ExprSlot::EMPTY);
+            self.len = 0;
+        }
+    }
+
+    fn clear_fast(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        debug_assert!(TRACK_USED);
+        for &idx in &self.used {
+            self.slots[idx as usize].inst = u32::MAX;
+        }
+        self.used.clear();
+        self.len = 0;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut new_slots = vec![ExprSlot::EMPTY; new_cap];
+        if TRACK_USED {
+            self.used.clear();
+        }
+        for s in self.slots.iter().copied().filter(|s| s.inst != u32::MAX) {
+            let mut idx = slot_home(s.hash, mask);
+            while new_slots[idx].inst != u32::MAX {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = s;
+            if TRACK_USED {
+                self.used.push(idx as u32);
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn lookup_or_insert(
+        &mut self,
+        m: &Module,
+        hash: u64,
+        inst: u32,
+        raw_srv: bool,
+        region: usize,
+    ) -> Option<V> {
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = slot_home(hash, mask);
+        loop {
+            let s = self.slots[idx];
+            if s.inst == u32::MAX {
+                self.slots[idx] = ExprSlot {
+                    hash,
+                    inst,
+                    raw_srv,
+                    region,
+                };
+                self.len += 1;
+                if TRACK_USED {
+                    self.used.push(idx as u32);
+                }
+                return None;
+            }
+            if s.hash == hash && m.key_eq(s.inst, s.raw_srv, s.region, inst, raw_srv, region) {
+                return Some(V::Inst(s.inst));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Removes the exact entry `(hash, inst, raw_srv, region)` using backward-shift deletion.
+    fn remove(&mut self, hash: u64, inst: u32, raw_srv: bool, region: usize) {
+        debug_assert!(!TRACK_USED);
+        if self.slots.is_empty() {
+            debug_assert!(false, "removing an expression from an empty table");
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = slot_home(hash, mask);
+        loop {
+            let s = self.slots[i];
+            if s.inst == u32::MAX {
+                debug_assert!(false, "expression trail entry missing from table");
+                return;
+            }
+            if s.hash == hash
+                && s.inst == inst
+                && s.raw_srv == raw_srv
+                && (!raw_srv || s.region == region)
+            {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        self.len -= 1;
+        let mut hole = i;
+        let mut j = (i + 1) & mask;
+        loop {
+            let s = self.slots[j];
+            if s.inst == u32::MAX {
+                self.slots[hole] = ExprSlot::EMPTY;
+                break;
+            }
+            let home = slot_home(s.hash, mask);
+            if ((hole.wrapping_sub(home)) & mask) < ((j.wrapping_sub(home)) & mask) {
+                self.slots[hole] = s;
+                hole = j;
+            }
+            j = (j + 1) & mask;
+        }
+    }
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -129,19 +327,39 @@ fn opposite(p: u8) -> u8 {
     }
 }
 
-/// What holds in the block being walked: values that are a known bit there,
-/// and comparisons (by their operands) with a known outcome.
+/// What holds in the block being walked: values that are a known bit there
+/// (`0` = unknown, `1` = false, `2` = true), and comparisons (by their
+/// operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: Vec<u8>,
+    bits_active: usize,
+    compares: FxMap<(u8, V, V), bool>,
 }
 
-/// The facts a block added, to forget when its part of the tree is done.
+enum MergeStep {
+    Enter(usize),
+    Leave {
+        known_mark: usize,
+        bits_mark: usize,
+        cmp_mark: usize,
+    },
+}
+
+/// Reusable scratch buffers carried across `Module::optimise` rounds.
 #[derive(Default)]
-struct Learned {
-    bits: Vec<V>,
-    compares: Vec<(u8, V, V)>,
+struct MergeScratch {
+    repl: Vec<Option<V>>,
+    known: ExprTable<false>,
+    read: ExprTable<true>,
+    facts: Facts,
+    known_trail: Vec<(u64, u32, bool, usize)>,
+    bits_trail: Vec<u32>,
+    cmp_trail: Vec<(u8, V, V)>,
+    steps: Vec<MergeStep>,
+    joins: FxMap<Vec<(usize, V)>, V>,
+    join_key: Vec<(usize, V)>,
+    func_flags: Vec<u8>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -229,12 +447,13 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            let mut scratch = MergeScratch::default();
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes, &mut scratch);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -353,13 +572,22 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
+    fn learn(
+        &self,
+        v: V,
+        holds: bool,
+        facts: &mut Facts,
+        bits_trail: &mut Vec<u32>,
+        cmp_trail: &mut Vec<(u8, V, V)>,
+        depth: u32,
+    ) {
         let V::Inst(i) = v else { return };
-        if facts.bits.contains_key(&v) {
+        if facts.bits[i as usize] != 0 {
             return;
         }
-        facts.bits.insert(v, holds);
-        learned.bits.push(v);
+        facts.bits[i as usize] = if holds { 2 } else { 1 };
+        facts.bits_active += 1;
+        bits_trail.push(i);
         if depth == 0 {
             return;
         }
@@ -367,12 +595,12 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(a, true, facts, learned, depth - 1);
-                self.learn(b, true, facts, learned, depth - 1);
+                self.learn(a, true, facts, bits_trail, cmp_trail, depth - 1);
+                self.learn(b, true, facts, bits_trail, cmp_trail, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(a, false, facts, learned, depth - 1);
-                self.learn(b, false, facts, learned, depth - 1);
+                self.learn(a, false, facts, bits_trail, cmp_trail, depth - 1);
+                self.learn(b, false, facts, bits_trail, cmp_trail, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -380,14 +608,21 @@ impl Module {
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(x, holds != (k != 0), facts, learned, depth - 1);
+                self.learn(
+                    x,
+                    holds != (k != 0),
+                    facts,
+                    bits_trail,
+                    cmp_trail,
+                    depth - 1,
+                );
             }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
                 if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
                     e.insert(!holds);
-                    learned.compares.push(key);
+                    cmp_trail.push(key);
                 }
             }
             _ => {}
@@ -730,12 +965,59 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if !self.pure_loads.is_empty() && self.pure_loads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
+    fn is_raw_srv(&self, func_flags: &[u8], i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if func_flags[*f as usize] & FUNC_RAW_BUFFER_LOAD == 0 {
+            return false;
+        }
+        let Some(&V::Inst(handle)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return false;
+        };
+        if func_flags[*annotate as usize] & FUNC_ANNOTATE_HANDLE == 0 {
+            return false;
+        }
+        let Some(&V::Const(props)) = a.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        words
+            .first()
+            .is_some_and(|&w| self.int_k(V::Const(w)) == Some((32, 11)))
+    }
+
+    fn key_hash(&self, func_flags: &[u8], i: u32, raw_srv: bool, region: usize) -> Option<u64> {
         let inst = &self.insts[i as usize];
+        // Region participates only for raw SRVs; remove() and key_eq() ignore it otherwise.
+        if raw_srv {
+            let Op::Call(f, args) = &inst.op else {
+                return None;
+            };
+            let mut h = fx_mix(7, region as u64);
+            h = fx_mix(h, u64::from(*f));
+            h = fx_mix(h, args.len() as u64);
+            for &a in args {
+                h = fx_val(h, a);
+            }
+            return Some(h);
+        }
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
@@ -748,34 +1030,152 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                fx_val(fx_val(fx_mix(0, *op as u64), a), b)
             }
-            Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
-            Op::Select(c, t, f) => Key::Select(*c, *t, *f),
-            Op::Extract(a, n) => Key::Extract(*a, *n),
+            Op::Cast(op, v) => fx_val(fx_mix(fx_mix(1, *op as u64), u64::from(inst.ty.0)), *v),
+            Op::Cmp(p, a, b) => fx_val(fx_val(fx_mix(2, u64::from(*p)), *a), *b),
+            Op::Select(c, t, f) => fx_val(fx_val(fx_val(3, *c), *t), *f),
+            Op::Extract(a, n) => fx_mix(fx_val(4, *a), u64::from(*n)),
             // A size query stays where the lowering put it: AMD's D3D12
             // compiler (amdxc64 32.0.32029.2010, RDNA4) crashes making the
             // pipeline of some compute programs when one `getDimensions`
             // serves the uses of another below it (29 of the title's
             // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
-            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
-            Op::Load(p) => Key::Load(*p),
+            Op::Call(f, args) => {
+                if func_flags[*f as usize] & FUNC_GET_DIMENSIONS != 0 {
+                    return None;
+                }
+                let mut h = fx_mix(5, u64::from(*f));
+                h = fx_mix(h, args.len() as u64);
+                for &a in args {
+                    h = fx_val(h, a);
+                }
+                h
+            }
+            Op::Gep(ty, p, idx) => {
+                let mut h = fx_val(fx_mix(6, u64::from(ty.0)), *p);
+                h = fx_mix(h, idx.len() as u64);
+                for &ix in idx {
+                    h = fx_val(h, ix);
+                }
+                h
+            }
+            Op::Load(p) => fx_val(8, *p),
             _ => return None,
         })
     }
 
+    fn key_eq(
+        &self,
+        a_inst: u32,
+        a_raw: bool,
+        a_reg: usize,
+        b_inst: u32,
+        b_raw: bool,
+        b_reg: usize,
+    ) -> bool {
+        if a_raw != b_raw {
+            return false;
+        }
+        let ia = &self.insts[a_inst as usize];
+        let ib = &self.insts[b_inst as usize];
+        if a_raw {
+            return a_reg == b_reg
+                && match (&ia.op, &ib.op) {
+                    (Op::Call(fa, aa), Op::Call(fb, ab)) => fa == fb && aa == ab,
+                    _ => false,
+                };
+        }
+        match (&ia.op, &ib.op) {
+            (Op::Bin(op1, a1, b1), Op::Bin(op2, a2, b2)) => {
+                if op1 != op2 {
+                    return false;
+                }
+                if a1 == a2 && b1 == b2 {
+                    return true;
+                }
+                a1 == b2
+                    && b1 == a2
+                    && matches!(op1, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.int_bits(ia.ty).is_some()
+                    && self.int_bits(ib.ty).is_some()
+            }
+            (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
+            (Op::Cmp(p1, a1, b1), Op::Cmp(p2, a2, b2)) => p1 == p2 && a1 == a2 && b1 == b2,
+            (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
+            (Op::Extract(a1, n1), Op::Extract(a2, n2)) => a1 == a2 && n1 == n2,
+            (Op::Call(f1, aa), Op::Call(f2, ab)) => f1 == f2 && aa == ab,
+            (Op::Gep(ty1, p1, i1), Op::Gep(ty2, p2, i2)) => ty1 == ty2 && p1 == p2 && i1 == i2,
+            (Op::Load(p1), Op::Load(p2)) => p1 == p2,
+            _ => false,
+        }
+    }
+
+    // A block inherits its predecessors' last memory definition only when
+    // they all agree. An unvisited back edge starts a new region at the
+    // header. A write anywhere on a branch (including a barrier or atomic)
+    // therefore cuts reuse through the join. Block and instruction IDs use
+    // disjoint ranges.
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, scratch: &mut MergeScratch) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+
+        scratch.repl.resize(self.insts.len(), None);
+        scratch.repl.fill(None);
+        scratch.known.reset_for_reuse();
+        scratch.read.clear_fast();
+        scratch.facts.bits.resize(self.insts.len(), 0);
+        if scratch.facts.bits_active != 0 {
+            scratch.facts.bits.fill(0);
+            scratch.facts.bits_active = 0;
+        }
+        scratch.facts.compares.clear();
+        scratch.known_trail.clear();
+        scratch.bits_trail.clear();
+        scratch.cmp_trail.clear();
+        scratch.steps.clear();
+        scratch.func_flags.clear();
+        scratch.func_flags.extend(self.funcs.iter().map(|f| {
+            let mut flags = 0u8;
+            if f.name == "dx.op.getDimensions" {
+                flags |= FUNC_GET_DIMENSIONS;
+            } else if f.name.starts_with("dx.op.rawBufferLoad.") {
+                flags |= FUNC_RAW_BUFFER_LOAD;
+            } else if f.name == "dx.op.annotateHandle" {
+                flags |= FUNC_ANNOTATE_HANDLE;
+            }
+            flags
+        }));
+
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -785,7 +1185,7 @@ impl Module {
                 again = false;
                 for &b in &tree.order {
                     for &p in &self.blocks[b].phis {
-                        if repl[p as usize].is_some() {
+                        if scratch.repl[p as usize].is_some() {
                             continue;
                         }
                         let Op::Phi(incoming) = &self.insts[p as usize].op else {
@@ -794,7 +1194,7 @@ impl Module {
                         let mut one = None;
                         let mut same = true;
                         for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
+                            let v = resolve(&scratch.repl, v);
                             if v == V::Inst(p) {
                                 continue;
                             }
@@ -805,7 +1205,7 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
-                            repl[p as usize] = Some(v);
+                            scratch.repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
                         }
@@ -813,160 +1213,196 @@ impl Module {
                 }
             }
         }
-        // The values every path to the block being walked has computed
-        // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
-        // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
-        let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
-        enum Step {
-            Enter(usize),
-            Leave(Vec<Key>, Learned),
-        }
-        let mut steps = vec![Step::Enter(0)];
-        while let Some(step) = steps.pop() {
+        scratch.steps.push(MergeStep::Enter(0));
+        while let Some(step) = scratch.steps.pop() {
             let b = match step {
-                Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                MergeStep::Enter(b) => b,
+                MergeStep::Leave {
+                    known_mark,
+                    bits_mark,
+                    cmp_mark,
+                } => {
+                    for (hash, inst, raw_srv, region) in
+                        scratch.known_trail.drain(known_mark..).rev()
+                    {
+                        scratch.known.remove(hash, inst, raw_srv, region);
                     }
-                    for v in learned.bits {
-                        facts.bits.remove(&v);
+                    for idx in scratch.bits_trail.drain(bits_mark..) {
+                        scratch.facts.bits[idx as usize] = 0;
+                        scratch.facts.bits_active -= 1;
                     }
-                    for k in learned.compares {
-                        facts.compares.remove(&k);
+                    for k in scratch.cmp_trail.drain(cmp_mark..) {
+                        scratch.facts.compares.remove(&k);
                     }
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let known_mark = scratch.known_trail.len();
+            let bits_mark = scratch.bits_trail.len();
+            let cmp_mark = scratch.cmp_trail.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
+                self.learn(
+                    resolve(&scratch.repl, c),
+                    b == t,
+                    &mut scratch.facts,
+                    &mut scratch.bits_trail,
+                    &mut scratch.cmp_trail,
+                    8,
+                );
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
-                Some(true) => yes,
-                Some(false) => no,
-                None => v,
+            let known_bit = |facts: &Facts, v: V| {
+                if facts.bits_active == 0 {
+                    return v;
+                }
+                if let V::Inst(idx) = v {
+                    match facts.bits[idx as usize] {
+                        2 => return yes,
+                        1 => return no,
+                        _ => {}
+                    }
+                }
+                v
             };
-            read.clear();
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
+            scratch.read.clear_fast();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                scratch.joins.clear();
                 for &p in &self.blocks[b].phis {
-                    if repl[p as usize].is_some() {
+                    if scratch.repl[p as usize].is_some() {
                         continue;
                     }
                     let ty = self.insts[p as usize].ty;
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = incoming
-                        .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
-                        .collect();
-                    key.sort();
+                    scratch.join_key.clear();
+                    scratch.join_key.extend(
+                        incoming
+                            .iter()
+                            .map(|&(v, from)| (from, resolve(&scratch.repl, v))),
+                    );
+                    scratch.join_key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
+                    scratch.join_key.push((ty.0 as usize, V::Global(u32::MAX)));
+                    match scratch.joins.get(&scratch.join_key) {
                         Some(&first) => {
-                            repl[p as usize] = Some(first);
+                            scratch.repl[p as usize] = Some(first);
                             changed = true;
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            scratch.joins.insert(scratch.join_key.clone(), V::Inst(p));
                         }
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept_len = 0usize;
+            for idx in 0..body.len() {
+                let i = body[idx];
                 map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
-                    let bit = known_bit(&facts, v);
+                    let v = resolve(&scratch.repl, v);
+                    let bit = known_bit(&scratch.facts, v);
                     changed |= bit != v;
                     bit
                 });
-                if let Op::Cmp(p, x, y) = self.insts[i as usize].op
-                    && let Some(&holds) = facts.compares.get(&(p, x, y))
+                if !scratch.facts.compares.is_empty()
+                    && let Op::Cmp(p, x, y) = self.insts[i as usize].op
+                    && let Some(&holds) = scratch.facts.compares.get(&(p, x, y))
                 {
-                    repl[i as usize] = Some(if holds { yes } else { no });
+                    scratch.repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
                     continue;
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
                 {
-                    repl[i as usize] = Some(v);
+                    scratch.repl[i as usize] = Some(v);
                     changed = true;
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key_hash(&scratch.func_flags, i, false, 0)
+                        .map(|h| (h, false, 0))
+                } else if regions.is_some()
+                    && class == Effect::Reads
+                    && self.is_raw_srv(&scratch.func_flags, i)
                 {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
+                    self.key_hash(&scratch.func_flags, i, true, region)
+                        .map(|h| (h, true, region))
+                } else {
+                    None
+                };
+                if let Some((hash, raw_srv, key_region)) = across {
+                    if let Some(first) = scratch
+                        .known
+                        .lookup_or_insert(self, hash, i, raw_srv, key_region)
+                    {
+                        scratch.repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    scratch.known_trail.push((hash, i, raw_srv, key_region));
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
+                    && let Some(hash) = self.key_hash(&scratch.func_flags, i, false, 0)
+                    && let Some(first) = scratch.read.lookup_or_insert(self, hash, i, false, 0)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
-                    }
-                    read.insert(key, V::Inst(i));
+                    scratch.repl[i as usize] = Some(first);
+                    changed = true;
+                    continue;
                 }
                 if class == Effect::Writes {
-                    read.clear();
+                    region = self.blocks.len() + i as usize;
+                    scratch.read.clear_fast();
                 }
-                kept.push(i);
+                body[kept_len] = i;
+                kept_len += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept_len);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = known_bit(&facts, resolve(&repl, c));
+                let c = known_bit(&scratch.facts, resolve(&scratch.repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            scratch.steps.push(MergeStep::Leave {
+                known_mark,
+                bits_mark,
+                cmp_mark,
+            });
             for &c in tree.children[b].iter().rev() {
-                steps.push(Step::Enter(c));
+                scratch.steps.push(MergeStep::Enter(c));
             }
         }
+        debug_assert_eq!(scratch.known.len, 0);
+        debug_assert_eq!(scratch.facts.bits_active, 0);
         if !changed {
             return false;
         }
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
-            blk.phis.retain(|&p| repl[p as usize].is_none());
+            blk.phis.retain(|&p| scratch.repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(&scratch.repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(&scratch.repl, v));
             }
         }
         true
@@ -1724,6 +2160,106 @@ mod tests {
     }
 
     #[test]
+    fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
+        for (uav, write, back_edge, different_offset, same) in [
+            (false, false, false, false, true),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (true, false, false, false, false),
+            (false, false, false, true, false),
+        ] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                then,
+                other,
+                join,
+                x,
+                y,
+                c,
+            } = diamond();
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(if uav { 0x100b } else { 11 });
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                // The next iteration observes this store before reaching join.
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(
+                join,
+                load,
+                vec![op, h, if different_offset { y } else { x }],
+            );
+            m.call(join, writes, vec![first, second]);
+            m.optimise(DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if same { first } else { second }]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
+        // The page directory's entry (`lower.rs` `memory`): the note of a
+        // page without a copy is a store on a branch between one lookup and
+        // the next, which parts reads that are not marked.
+        for marked in [true, false] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                        ..
+                    },
+                other,
+                join,
+                x,
+                y,
+                ..
+            } = diamond();
+            let first = m.call(b, reads, vec![x, y]);
+            m.call(other, writes, vec![x, y]);
+            let second = m.call(join, reads, vec![x, y]);
+            let elsewhere = m.call(join, reads, vec![y, x]);
+            if marked {
+                for v in [first, second, elsewhere] {
+                    m.mark_pure(v);
+                }
+            }
+            m.call(join, writes, vec![first, second]);
+            m.call(join, writes, vec![first, elsewhere]);
+            m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [
+                    vec![first, if marked { first } else { second }],
+                    vec![first, elsewhere]
+                ]
+            );
+            m.write();
+        }
+    }
+
+    #[test]
     fn a_join_of_one_value_and_two_equal_joins() {
         let Diamond {
             k: Kit { mut m, writes, .. },
@@ -2266,5 +2802,81 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn expr_table_handles_collisions_lifo_removal_and_fast_clear() {
+        let Kit { mut m, b, pure, .. } = kit();
+        let x = m.i32(7);
+        let y = m.i32(11);
+        let z = m.i32(13);
+        let a0 = m.call(b, pure, vec![x, y]);
+        let a1 = m.call(b, pure, vec![x, z]);
+        let a2 = m.call(b, pure, vec![y, z]);
+        let a0_dup = m.call(b, pure, vec![x, y]);
+        let (V::Inst(i0), V::Inst(i1), V::Inst(i2), V::Inst(i0_dup)) = (a0, a1, a2, a0_dup) else {
+            unreachable!()
+        };
+
+        // Force all entries onto the same hash chain so backward-shift removal
+        // and duplicate matching are exercised across adjacent probe slots.
+        let mut table = ExprTable::<false>::default();
+        let forced_hash = 0x1234_5678_9abc_def0;
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0, false, 0), None);
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i1, false, 0), None);
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i2, false, 0), None);
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i0_dup, false, 0),
+            Some(a0)
+        );
+        // raw_srv flag and region keep distinct namespaces even on identical hashes.
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0, true, 1), None);
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0, true, 2), None);
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i0, true, 1),
+            Some(a0)
+        );
+
+        // Remove middle chain items; remaining chain entries must still be found.
+        table.remove(forced_hash, i1, false, 0);
+        table.remove(forced_hash, i0, true, 1);
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i2, false, 0),
+            Some(a2)
+        );
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i0, true, 2),
+            Some(a0)
+        );
+        table.remove(forced_hash, i0, true, 2);
+        table.remove(forced_hash, i2, false, 0);
+        table.remove(forced_hash, i0, false, 0);
+        assert_eq!(table.len, 0);
+
+        // Verify tracked table clear_fast() across automatic capacity growth.
+        let mut tracked = ExprTable::<true>::default();
+        let mut inserted = Vec::new();
+        for n in 0..80u32 {
+            let v = m.i32(100 + n);
+            let call = m.call(b, pure, vec![x, v]);
+            let V::Inst(inst) = call else { unreachable!() };
+            inserted.push((n, inst, call));
+            assert_eq!(
+                tracked.lookup_or_insert(&m, u64::from(n), inst, false, 0),
+                None
+            );
+        }
+        assert!(tracked.slots.len() > 64);
+        assert_eq!(tracked.len, 80);
+        assert_eq!(
+            tracked.lookup_or_insert(&m, 42, inserted[42].1, false, 0),
+            Some(inserted[42].2)
+        );
+        tracked.clear_fast();
+        assert_eq!(tracked.len, 0);
+        assert_eq!(
+            tracked.lookup_or_insert(&m, 42, inserted[42].1, false, 0),
+            None
+        );
     }
 }

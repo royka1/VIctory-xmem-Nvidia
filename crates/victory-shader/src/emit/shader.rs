@@ -2,6 +2,8 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use std::collections::HashMap;
+
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
@@ -112,7 +114,7 @@ pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
 pub const RECORDS_ENTRIES: u32 = 1 << 20;
 pub const RECORDS_SHAPES: u32 = 1 << 22;
-pub const RECORDS_REVISION: u32 = 9;
+pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
 pub const RECORD_PLACES: u32 = 1 << 22;
 pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;
@@ -136,6 +138,116 @@ pub fn record_places(first: u32, second: u32) -> [u32; 2] {
     [x >> RECORD_PLACE_SHIFT, y >> RECORD_PLACE_SHIFT]
 }
 
+/// Where in a view's record (32 bytes in the title's heap) the host writes
+/// [`record_place_offsets`] of its key: words 4 and 5, beside the tag, the
+/// key and the slot the host gave it (words 0 to 3).
+pub const RECORD_PLACES_AT: u32 = 16;
+
+/// The byte offsets, in the table of the views' slots (16 bytes a place),
+/// of the two places [`record_places`] gives the key `(first, second)`. A
+/// function of the key alone: right in every copy of the record, however
+/// old, where the slot in word 3 may have been given away since. The host
+/// writes them into every view's record ([`RECORD_PLACES_AT`]); shaders
+/// translated with [`records_carry_places`] read them there instead of
+/// hashing the key again.
+pub fn record_place_offsets(first: u32, second: u32) -> [u32; 2] {
+    record_places(first, second).map(|place| (place % RECORD_PLACES) << 4)
+}
+
+/// `VICTORY_RECORD_PLACES`: which views read through their records find
+/// their slots at the places the record carries ([`RECORD_PLACES_AT`]), not
+/// at places hashed from the key again (some 16 scalar instructions less for
+/// each one a program resolves, every wave).
+/// - unset or `0`: none.
+/// - `1`: textures. The same slot either way where the record was written
+///   by the host or copied whole, as a console texture descriptor (eight
+///   dwords) always is.
+/// - `2`: every view found by its slot, typed buffers too (whose console
+///   descriptors are four dwords: a title copying only those would leave the
+///   places of the record that was there before, and the view read nothing).
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn records_carry_places() -> u32 {
+    #[cfg(test)]
+    if let Some(level) = CARRY_PLACES_HERE.get() {
+        return level;
+    }
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match crate::envs::var("VICTORY_RECORD_PLACES").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        }
+    })
+}
+
+/// Where in a buffer view's record the host writes the view's range when
+/// [`records_carry_ranges`] is on: words 4 to 7, in place of the places of
+/// its key (the table of the views' slots holds no key of a view a program
+/// reads as raw bytes, and typed buffers then hash their places).
+/// [`record_range_words`] gives them.
+pub const RECORD_RANGE_AT: u32 = 16;
+/// Word 7 of a record that carries its range: its word 2 (the key's second
+/// half) with these bits flipped, so that no record carrying anything else
+/// there (zeros, places, or a key copied as it is) passes for one.
+pub const RECORD_RANGE_MARK: u32 = u32::from_le_bytes(*b"vRNG");
+/// Where in word 3 of a record that carries its range (beside the host's
+/// slot hint, bits 0 to 19, and its flags, bits 30 and 31) bits 32 to 39
+/// of the view's first byte are.
+pub const RECORD_RANGE_HIGH: u32 = 20;
+
+/// What the host writes into the record of key `(first, second)` of a view
+/// of `len` bytes from title address `start` on, when
+/// [`records_carry_ranges`] is on: words 4 to 7 (at [`RECORD_RANGE_AT`]) and
+/// the bits it ors into word 3. The words are the range the program would
+/// find in the host's table for the record: the start's low 32 bits and the
+/// length, then the key itself, by which a program tells them from what a
+/// record left there before holds (a title that copied only words 0 to 3, a
+/// console buffer descriptor's four dwords). A function of the key and its
+/// view alone, so every whole copy of the record stays right.
+pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u32; 4], u32) {
+    (
+        [start as u32, len, first, second ^ RECORD_RANGE_MARK],
+        ((start >> 32) as u32 & 0xFF) << RECORD_RANGE_HIGH,
+    )
+}
+
+/// `VICTORY_RECORD_RANGES`: whether programs read the buffers they read as
+/// raw bytes through their records without the host's table of ranges:
+/// constant buffer views by the address and size their records name,
+/// other buffer views by the range the host wrote into their records
+/// ([`record_range_words`]). Spares every such buffer a dependent load (the
+/// table's row, between the record's and the view's) and some 15 scalar
+/// instructions. A record whose words 4 to 7 do not hold its own range
+/// (copied by halves, which a title never did that we know of) reads as an
+/// empty view. Typed buffers then hash their key's places at any
+/// [`records_carry_places`] level: a buffer's record carries its range
+/// where the places would be.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn records_carry_ranges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CARRY_RANGES_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var("VICTORY_RECORD_RANGES")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`records`], [`records_carry_places`] and
+    /// [`records_carry_ranges`].
+    pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -152,6 +264,10 @@ pub fn set_records(first: u32) {
 }
 
 pub fn records() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = RECORDS_HERE.get() {
+        return first;
+    }
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// [`RootType::Other`] user words the host fills with the console address
@@ -276,6 +392,9 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
+    user_handle: Option<V>,
+    /// Entry-block loads and their lazily extracted dwords.
+    user_rows: HashMap<u32, (V, [Option<V>; 4])>,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -338,6 +457,8 @@ impl Shader {
             mesh: None,
             geometry: None,
             user_data: 0,
+            user_handle: None,
+            user_rows: HashMap::new(),
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
@@ -388,8 +509,47 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    /// The user-data constant-buffer handle, once a word has been read
+    /// through [`Shader::user_word`]: the uniformity proof needs it.
+    pub(crate) fn user_handle(&self) -> Option<V> {
+        self.user_handle
+    }
+
+    /// Read a dword from the constants the host binds for the whole shader.
+    /// The entry block dominates all uses, including those behind stores.
+    pub(crate) fn user_word(&mut self, index: u32) -> V {
+        self.user_data = self.user_data.max(index + 1);
+        let (row, column) = (index / 4, (index % 4) as usize);
+        if let Some((value, words)) = self.user_rows.get_mut(&row) {
+            return *words[column]
+                .get_or_insert_with(|| self.m.extract(self.entry, *value, column as u32));
+        }
+        let h = match self.user_handle {
+            Some(h) => h,
+            None => {
+                let h = self.user_data_handle();
+                self.user_handle = Some(h);
+                h
+            }
+        };
+        let row_index = self.m.i32(row);
+        let value = self.op(
+            self.entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.t.cbuf_ret,
+            59,
+            &[h, row_index],
+        );
+        let word = self.m.extract(self.entry, value, column as u32);
+        let mut words = [None; 4];
+        words[column] = Some(word);
+        self.user_rows.insert(row, (value, words));
+        word
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
-    pub(crate) fn user_data_handle(&mut self) -> V {
+    fn user_data_handle(&mut self) -> V {
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
@@ -638,7 +798,7 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = super::program_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -655,6 +815,10 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        #[cfg(test)]
+        if super::TEST_DIRECTORY_LOADS.get().is_some() {
+            super::TEST_DIRECTORY_LOADS.set(Some(self.m.test_live_pure_loads()));
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
@@ -1113,4 +1277,36 @@ impl Shader {
 fn mesh_early_stores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("VICTORY_MESH_EARLY_STORES").is_ok_and(|v| v.trim() == "0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_data_reuses_entry_rows_and_dwords() {
+        let mut s = Shader::new(false);
+        let a = s.user_word(1);
+        let b = s.user_word(3);
+        let c = s.user_word(63);
+        assert_eq!(s.user_word(1), a);
+        assert_eq!(s.user_word(3), b);
+        assert_eq!(s.user_word(63), c);
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_eq!(s.user_data, 64);
+        assert_eq!(s.user_rows.len(), 2);
+        assert_eq!(s.user_rows[&0].1, [None, Some(a), None, Some(b)]);
+        assert_eq!(s.user_rows[&15].1, [None, None, None, Some(c)]);
+        let zero = s.m.i32(0);
+        let col = s.m.i8(0);
+        for (index, word) in [a, b, c, a, b, c].into_iter().enumerate() {
+            let index = s.m.i32(index as u32);
+            s.op(s.entry, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[index, zero, col, word]);
+        }
+        s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+        let kind = super::super::bitcode::census::KINDS.iter()
+            .position(|&name| name == "cbuffer_load").unwrap();
+        assert_eq!(s.m.census().counts[kind], 2);
+    }
 }

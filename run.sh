@@ -2,7 +2,7 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play) ;;
+  shaders|warm|play|replay) ;;
   doctor) exec "$root/tools/doctor.sh" "$@";;
   *) echo "usage: run.sh doctor|shaders|warm|play [VAR=value...]"; exit 1;;
 esac
@@ -78,6 +78,29 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# VICTORY_DLSS=<mode> (quality, balanced, performance): NVIDIA DLSS does the
+# title's upscaling (crates/victory-gpu/src/dlss.rs). It needs Streamline's
+# files (deps/streamline, from VIctory-SandBar's build), NVAPI (Proton's
+# dxvk-nvapi) and the driver's NGX loader (nvngx.dll) in the prefix, as
+# Proton itself puts them there.
+if [ -n "${VICTORY_DLSS:-}" ] && [ "$VICTORY_DLSS" != 0 ]; then
+  sys32=$WINEPREFIX/drive_c/windows/system32
+  ngx=$(dirname "$(readlink -f /usr/lib64/libGLX_nvidia.so.0 2>/dev/null || echo /usr/lib64/x)")/nvidia/wine
+  nvapi=${PROTON_DIR:+$PROTON_DIR/files/lib/wine/nvapi/x86_64-windows/nvapi64.dll}
+  if [ ! -f "$root/deps/streamline/sl.interposer.dll" ] || [ ! -f "$root/deps/d3d11.dll" ] || [ ! -f "${nvapi:-/x}" ] || [ ! -f "$ngx/nvngx.dll" ]; then
+    echo "VICTORY_DLSS: missing deps/streamline, deps/d3d11.dll, Proton's nvapi64.dll or the driver's nvngx.dll; DLSS left off"
+    unset VICTORY_DLSS
+  else
+    # dxvk-nvapi imports d3d11, which this prefix lacks: DXVK's, of the same
+    # release as deps/dxgi.dll (3.1.1).
+    for f in "$nvapi" "$ngx/nvngx.dll" "$ngx/_nvngx.dll" "$root/deps/d3d11.dll"; do
+      [ -f "$f" ] && ! cmp -s "$f" "$sys32/${f##*/}" && cp -f "$f" "$sys32/"
+    done
+    export VICTORY_STREAMLINE_DIR=$(win "$root/deps/streamline")
+    export DXVK_ENABLE_NVAPI=1 NVIDIA_WINE_DLL_DIR=$ngx
+    WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,d3d11=n"
+  fi
+fi
 # VICTORY_UM_LAYER_DISABLE=1: without NVIDIA's layer (unified memory then
 # falls back to copies). The layer is named in VK_INSTANCE_LAYERS, and the
 # loader keeps a layer named there whatever its disable_environment says.
@@ -134,8 +157,10 @@ cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used); if [ "${WARM_AGAIN:-0}" = 1 ]; then args+=(--again); fi
-    if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi;;
+    if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi
+    if [ -n "${WARM_JOBS:-}" ]; then args+=(--jobs "$WARM_JOBS"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
+  replay) read -r -a extra <<< "${REPLAY_ARGS:-}"; args=(replay "$(win "$REPLAY_DIR")" "${extra[@]}");;
 esac
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

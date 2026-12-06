@@ -566,6 +566,21 @@ fn upscaler() -> &'static Upscaler {
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
         let fsr = |scale, name, short| Upscaler { scale, name, short };
+        // `VICTORY_DLSS`: the title's FidelityFX path at the mode's scale
+        // (at least 0.5, the least the title takes), upscaled by DLSS.
+        if let Some(a) = crate::dlss::asked().filter(|_| crate::dlss::ready()) {
+            let (name, short) = match a.mode {
+                crate::dlss::plan::Mode::Dlaa => ("DLSS DLAA", "DLAA"),
+                crate::dlss::plan::Mode::Quality => ("DLSS Quality", "DLSS Q"),
+                crate::dlss::plan::Mode::Balanced => ("DLSS Balanced", "DLSS B"),
+                crate::dlss::plan::Mode::Performance => ("DLSS Performance", "DLSS P"),
+                crate::dlss::plan::Mode::UltraPerformance => ("DLSS Ultra Performance", "DLSS UP"),
+            };
+            let scale = var("VICTORY_FFX_SCALE")
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(a.mode.scale().max(0.5));
+            return fsr(scale, name, short);
+        }
         match var("VICTORY_FSR_4K").as_deref() {
             Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),

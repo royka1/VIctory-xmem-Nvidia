@@ -21,6 +21,86 @@ static WARMING: RwLock<()> = RwLock::new(());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+/// Who first wanted each page (`Want`), and the pages shown to the card at
+/// their mapping by that: which asks make the title's maps cost binds.
+static WHO: [std::sync::atomic::AtomicU8; PAGES] = [const { std::sync::atomic::AtomicU8::new(0) }; PAGES];
+static AT_ONCE_BY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// (`bind_ahead`) Pages shown to the card at their mapping, early: the layer
+/// binds them on a queue submissions do not wait for, until the card is about
+/// to read them (`needed`).
+static EARLY: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+
+/// `VICTORY_BIND_AHEAD=1` (an experiment, with the layer): pages the title maps
+/// where something wanted a page before are bound on a queue of the layer's
+/// that the title's submissions do not wait for, until a draw's tables or
+/// another want reach them (`needed`): then the next submission waits for
+/// their binds. Without that (the first try) objects' vertices were read
+/// before their binds were done: grey stretched parts (the user, 2026-12-06).
+pub(crate) fn bind_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// The card is about to read [at, at + len): pages of it bound early are
+/// waited for by the layer's next submission.
+pub(crate) fn needed(at: usize, len: usize) {
+    if len == 0 || at >= SPACE.1 || !bind_ahead() {
+        return;
+    }
+    let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
+    let mut run: Option<(usize, usize)> = None;
+    let tell = |from: usize, to: usize| {
+        if let Some(um) = get() {
+            um.show_as(um.anchor, 0, (to - from) * K64, from << 16, NEEDED);
+        }
+    };
+    for word in first / 64..=last / 64 {
+        let low = if word == first / 64 { first % 64 } else { 0 };
+        let high = if word == last / 64 { last % 64 } else { 63 };
+        let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
+        if EARLY[word].load(Ordering::Relaxed) & mask == 0 {
+            continue;
+        }
+        let mut taken = EARLY[word].fetch_and(!mask, Ordering::AcqRel) & mask;
+        while taken != 0 {
+            let page = word * 64 + taken.trailing_zeros() as usize;
+            run = match run {
+                Some((from, to)) if to == page => Some((from, page + 1)),
+                Some((from, to)) => {
+                    tell(from, to);
+                    Some((page, page + 1))
+                }
+                None => Some((page, page + 1)),
+            };
+            taken &= taken - 1;
+        }
+    }
+    if let Some((from, to)) = run {
+        tell(from, to);
+    }
+}
+const WHO_NAMES: [&str; 11] = [
+    "other", "root views onward", "buffer copies", "records' rows", "records' views",
+    "memory directory", "gpu addresses", "mirrors", "draw tables", "page writes",
+    "records' views, unmapped then",
+];
+
+/// The asker of a [`want_by`].
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Want {
+    Onward = 1,
+    Shadow = 2,
+    Row = 3,
+    Described = 4,
+    Directory = 5,
+    GpuAt = 6,
+    Mirror = 7,
+    Table = 8,
+    PageWrite = 9,
+    /// (a [`Want::Described`] page the title had not mapped then)
+    DescribedHole = 10,
+}
 
 const BINDS: usize = 0;
 const UNBINDS: usize = 1;
@@ -40,7 +120,8 @@ const SEEN_AT_ONCE: usize = 14;
 const NOT_SEEN: usize = 15;
 const SEEN_LATER: usize = 16;
 const NOT_REVEALED: usize = 17;
-static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+const UNWANTED: usize = 18;
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 const SITES: usize = 64;
 static SITE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
@@ -163,11 +244,26 @@ fn reveal(page: usize) {
     }
 }
 
-pub(crate) fn want(at: usize, len: usize) {
+pub(crate) fn want_by(at: usize, len: usize, who: Want) {
+    want_as(at, len, who as u8);
+}
+
+fn want_as(at: usize, len: usize, who: u8) {
     if len == 0 || at >= SPACE.1 {
         return;
     }
     let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
+    // (`lazy_views`: a page records' views wanted first, wanted now by
+    // another too, is not let go with the views' wants)
+    let described = |w: u8| w == Want::Described as u8 || w == Want::DescribedHole as u8;
+    if lazy_views() && !described(who) {
+        for page in first..=last {
+            if described(WHO[page].load(Ordering::Relaxed)) {
+                WHO[page].store(who, Ordering::Relaxed);
+            }
+        }
+    }
+    needed(at, len);
     for word in first / 64..=last / 64 {
         let low = if word == first / 64 { first % 64 } else { 0 };
         let high = if word == last / 64 { last % 64 } else { 63 };
@@ -177,10 +273,42 @@ pub(crate) fn want(at: usize, len: usize) {
         }
         let mut new = mask & !WANT[word].fetch_or(mask, Ordering::AcqRel);
         while new != 0 {
+            let page = word * 64 + new.trailing_zeros() as usize;
+            let who = if who == Want::Described as u8
+                && TABLE[page].load(Ordering::Relaxed) & (BOUND | EAGER) == 0
+            {
+                Want::DescribedHole as u8
+            } else {
+                who
+            };
+            WHO[page].store(who, Ordering::Relaxed);
             reveal(word * 64 + new.trailing_zeros() as usize);
             new &= new - 1;
         }
     }
+}
+
+/// `VICTORY_LAZY_VIEWS=1` (an experiment): what only records' buffer views
+/// wanted is no longer wanted once the title lets the page go, so its next map
+/// there is not bound at once (in the intro's streaming scene ~95,000 pages,
+/// 99 % of them where the title had a page when the view was made: it maps
+/// anew under old views). The draws' table scans want the ranges of the buffer
+/// views they meet, so a view still in use has its pages shown before its
+/// submission. Not covered: a view a shader picks by an index it works out
+/// itself (not from constants).
+pub(crate) fn lazy_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_VIEWS").is_some_and(|v| v == "1"))
+}
+
+fn whole_onward() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_WANT_WHOLE").is_some_and(|v| v == "1"))
+}
+
+/// Whether `page` is wanted by a root view's run (`want_onward`).
+fn onward(page: usize) -> bool {
+    wanted(page) && WHO[page].load(Ordering::Relaxed) == Want::Onward as u8
 }
 
 pub(crate) fn want_onward(at: usize) {
@@ -192,7 +320,26 @@ pub(crate) fn want_onward(at: usize) {
         return;
     }
     let end = (super::reach(at as u64) as usize).min(at.saturating_add(1 << 30));
-    want(at, end.saturating_sub(at).max(CELL - at % CELL));
+    let len = end.saturating_sub(at).max(CELL - at % CELL);
+    // Only as far as the title has it mapped: what a shader reads from the
+    // address on is mapped when it runs, and cannot run over a page the title
+    // has not mapped. What it maps later right after the run joins it
+    // (`bind`); past a hole it is other memory, and wanting it made each of
+    // the title's later maps there a bind at once (in the intro's streaming
+    // scene ~225,000 pages in 3 minutes, all but 10 past the first hole; the
+    // driver took up to 4 s to do them and every submission waited,
+    // 2026-12-06). `VICTORY_ROOT_WANT_WHOLE=1`: as before, to the reach.
+    let first = at >> 16;
+    let last = (at + len).div_ceil(K64).min(PAGES);
+    let run = if whole_onward() {
+        last
+    } else {
+        (first..last)
+            .find(|&p| TABLE[p].load(Ordering::Relaxed) & (BOUND | EAGER) == 0)
+            .unwrap_or(last)
+    };
+    let held = (run << 16).max(at + 1).min(at + len);
+    want_by(at, held - at, Want::Onward);
     ONWARD[word].fetch_or(bit, Ordering::Release);
 }
 
@@ -461,6 +608,17 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         return None;
     }
     mark(at, len);
+    // Mapped right after a root view's run: the run goes on over it (and
+    // over what is mapped after it, below).
+    let joins = first > 0 && onward(first - 1);
+    if joins {
+        for p in first..first + was.len() {
+            if !wanted(p) {
+                WHO[p].store(Want::Onward as u8, Ordering::Relaxed);
+                WANT[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+            }
+        }
+    }
     let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
     let mut ok = true;
     let mut k = 0;
@@ -470,10 +628,20 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .take_while(|&i| kind(i) == (touched, seen))
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
-        let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { HIDDEN };
+        let protection = if touched { READ_WRITE } else { 0 } | if seen { MAP_AHEAD } else { HIDDEN };
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
+            if seen {
+                for i in 0..n {
+                    let who = WHO[first + k + i].load(Ordering::Relaxed) as usize;
+                    AT_ONCE_BY[who & 15].fetch_add(1, Ordering::Relaxed);
+                    if bind_ahead() {
+                        let p = first + k + i;
+                        EARLY[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                    }
+                }
+            }
         }
         if !shown {
             super::unalias(base, n * K64);
@@ -530,6 +698,13 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         k += n;
     }
     count(BINDS, was.len() as u64);
+    if joins {
+        let next = first + was.len();
+        let end = (next..PAGES.min(next + (1 << 14)))
+            .find(|&p| TABLE[p].load(Ordering::Relaxed) & (BOUND | EAGER) == 0 || wanted(p))
+            .unwrap_or(next);
+        want_by(next << 16, (end - next) << 16, Want::Onward);
+    }
     Some(ok)
 }
 
@@ -553,6 +728,14 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         }
         if e & (BOUND | SEEN) == BOUND | SEEN {
             uncount(NOW_SEEN);
+        }
+        let page = first + k;
+        if lazy_views()
+            && wanted(page)
+            && matches!(WHO[page].load(Ordering::Relaxed), w if w == Want::Described as u8 || w == Want::DescribedHole as u8)
+        {
+            WANT[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+            count(UNWANTED, 1);
         }
         if e & (BOUND | REAL) == BOUND | REAL {
             uncount(NOW_REAL);
@@ -809,6 +992,17 @@ pub(super) fn line() -> Option<String> {
     let card = format!(
         "; {} of the mapped shown to the card, since the start {} at once, {} not, {} of those when first read",
         n[NOW_SEEN], n[SEEN_AT_ONCE], n[NOT_SEEN], n[SEEN_LATER]
+    );
+    let mut by = String::new();
+    for (i, name) in WHO_NAMES.iter().enumerate() {
+        let n = AT_ONCE_BY[i].load(Ordering::Relaxed);
+        if n != 0 {
+            let _ = write!(by, "{}{name} {n}", if by.is_empty() { "" } else { ", " });
+        }
+    }
+    let card = format!(
+        "{card} (at once, by who first wanted the page: {by}; let go by records' views when unmapped: {})",
+        n[UNWANTED]
     );
     Some(format!(
         "lazy pages: {} mapped in the table, {} of them at the title's address{card}; since the start {} mappings and {} unmappings, {} pages touched by the title, {} by us, {} beside those, {} for the kernel ({} failed); {} MiB read and {} MiB written through pool windows, {} copies stopped at an unmapped page; {} MiB of windows touched ahead; touched from:{from}",

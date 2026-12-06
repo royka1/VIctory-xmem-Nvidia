@@ -162,8 +162,20 @@ pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
 };
 
+/// `VICTORY_NO_WAITS=1` (a diagnosis: the picture is wrong): the title's waits
+/// for shader writes are left out (global and unordered-access barriers; texture
+/// transitions and the waits of the argument clamps stay), to bound what the
+/// waits cost the card.
+pub(crate) fn no_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NO_WAITS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList7, barrier: &D3D12_GLOBAL_BARRIER) {
+    if no_waits() && barrier.SyncAfter != CLAMPED.SyncAfter {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let _sample = crate::host::rtstamps::sample(|| list, "port: named barrier");
     unsafe {

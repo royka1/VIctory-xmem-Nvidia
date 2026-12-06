@@ -75,6 +75,8 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Queue `queue` went past a wait that was not met (at a present).
+    fn forced(_queue: usize) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -107,6 +109,25 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// It goes (or is taken along) for its queue `queue`, before what that
+    /// queue has behind it.
+    fn passed(&self, _queue: usize) {}
+    /// Diagnostics: what it is for the timeline's record of the line (a name,
+    /// an object and a value; "" for nothing).
+    fn note(&self) -> (&'static str, usize, u64) {
+        ("", 0, 0)
+    }
+}
+
+/// Diagnostics: an entry of `queue` goes (or is taken along), in the
+/// timeline (`VICTORY_TIMELINE`): "line: queue" with the queue, then what it is.
+fn note_line(queue: usize, (name, a, b): (&'static str, usize, u64)) {
+    #[cfg(feature = "diagnostics")]
+    if !name.is_empty() && crate::timeline::on() {
+        crate::timeline::told("line: queue", queue, 0);
+        crate::timeline::told(name, a, b);
+    }
+    let _ = (queue, name, a, b);
 }
 
 struct Entry<W> {
@@ -451,8 +472,11 @@ impl<W: Work> Lane<W> {
                 mark: theirs,
             } = next;
             let waits = what.ask().is_some() && what.raises();
+            let note = what.note();
+            what.passed(queue);
             match entry.what.take_along(what) {
                 Ok(run) => {
+                    note_line(queue, note);
                     runs += usize::from(run);
                     mark = mark.max(theirs);
                     if waits {
@@ -478,7 +502,20 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
+        note_line(entry.queue, entry.what.note());
+        let queue = entry.queue;
+        entry.what.passed(queue);
+        if forced {
+            W::forced(queue);
+        }
         entry.what.go(forced);
+        #[cfg(feature = "diagnostics")]
+        if runs > 0 && crate::timeline::on() {
+            // The host's submission number it became (the last sent).
+            let sent = crate::host::host().map_or(0, crate::host::Host::sent_number);
+            crate::timeline::told("line: ran", queue, sent);
+        }
+        let _ = queue;
         {
             let mut state = self.lock();
             state.running = None;
@@ -591,6 +628,37 @@ impl Work for Job {
 
     fn marked(&mut self, mark: u64) {
         crate::port_journal::set_mark(mark);
+    }
+
+    fn passed(&self, queue: usize) {
+        // A memory value a flight in the air writes, on the other host queue:
+        // the queue's next flight waits for that queue (`crate::host::side`).
+        if let Job::Value(wait) = self
+            && crate::host::side::on()
+            && !wait.met()
+            && crate::host::late_writer(wait)
+                .is_some_and(|on| on != usize::from(crate::queue::on_side(queue)))
+        {
+            sync_later(queue);
+        }
+    }
+
+    fn forced(queue: usize) {
+        if crate::host::side::on() {
+            sync_later(queue);
+        }
+    }
+
+    fn note(&self) -> (&'static str, usize, u64) {
+        match self {
+            &Job::Wait(fence, value) => ("line: wait", fence, value),
+            Job::Value(wait) => ("line: value wait", wait.address(), wait.reference()),
+            Job::Run(_, lists, _) => ("line: run", lists.len(), 0),
+            Job::Joined(_, lists, _, parts, _) => ("line: joined", lists.len(), parts.len() as u64),
+            &Job::Signal(fence, value) => ("line: signal", fence, value),
+            Job::Present(..) => ("line: present", 0, 0),
+            Job::Lists(..) | Job::Map(..) => ("", 0, 0),
+        }
     }
 
     fn met(ask: &Ask) -> bool {
@@ -706,7 +774,11 @@ impl Work for Job {
                     format!("RUN submission of {} lists (its thread's)", order.len())
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
+                    Some(host) => crate::host::side::route(
+                        crate::queue::on_side(queue),
+                        synced(queue),
+                        || host.execute_late(lists, order),
+                    ),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
@@ -722,7 +794,11 @@ impl Work for Job {
                     )
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
+                    Some(host) => crate::host::side::route(
+                        crate::queue::on_side(queue),
+                        synced(queue),
+                        || host.execute_parts(lists, order, &parts),
+                    ),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
@@ -768,6 +844,30 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// Title queues whose next flight waits for the other host queue first
+/// (`crate::host::side`): they went past a wait met there.
+static SYNC: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn sync_later(queue: usize) {
+    let mut s = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.contains(&queue) {
+        s.push(queue);
+    }
+}
+
+/// Whether queue `queue`'s flight waits for the other host queue (and no
+/// longer after it).
+fn synced(queue: usize) -> bool {
+    let mut s = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    match s.iter().position(|&q| q == queue) {
+        Some(at) => {
+            s.swap_remove(at);
+            true
+        }
+        None => false,
+    }
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.

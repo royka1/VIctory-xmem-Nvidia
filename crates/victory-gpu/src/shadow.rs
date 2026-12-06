@@ -1598,7 +1598,7 @@ fn card_reads(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<
             crate::um::lazy::want_onward(address as usize);
         } else {
             let len = if len <= 1 { shadow.left(address) } else { len };
-            crate::um::lazy::want(address as usize, len as usize);
+            crate::um::lazy::want_by(address as usize, len as usize, crate::um::lazy::Want::Shadow);
         }
     }
     found

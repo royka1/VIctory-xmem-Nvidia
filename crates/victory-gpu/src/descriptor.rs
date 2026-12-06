@@ -536,7 +536,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -571,6 +571,42 @@ impl View {
     }
 }
 
+#[derive(Default)]
+struct ViewHasher(u64);
+
+impl ViewHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+}
+
+impl std::hash::Hasher for ViewHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.mix(u64::from_ne_bytes(c.try_into().unwrap()));
+        }
+        for &b in chunks.remainder() {
+            self.mix(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type ViewMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<ViewHasher>>;
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -595,13 +631,13 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: ViewMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: ViewMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -610,11 +646,11 @@ struct Views {
 /// or shape) and a released resource take it alone.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    by_resource: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -643,6 +679,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
+#[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -802,7 +839,6 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     match &view {
         View::Constant(address, size) => {
             #[cfg(windows)]
@@ -814,7 +850,8 @@ fn words_for(view: View) -> [u32; 2] {
             #[cfg(windows)]
             crate::um::cpu_pointer(*address, u64::from(*size), "inline constant descriptor");
             if let Some(words) = constant_words(*address, *size) {
-                NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return words;
             }
         }
@@ -834,15 +871,20 @@ fn words_for(view: View) -> [u32; 2] {
             }
             if address >> PLACED_ADDRESS_BITS == 0 {
                 // Nearly every placed view has a shape seen before.
-                let known =
-                    shape_seen(&shape).or_else(|| views_read().shape_index.get(&shape).copied());
-                let number = known.or_else(|| views_write().shape(shape));
-                if let Some(number) = number {
-                    shape_see(&shape, number);
-                }
-                let shape = number;
+                let shape = match shape_seen(&shape) {
+                    Some(number) => Some(number),
+                    None => {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let number = known.or_else(|| views_write().shape(shape));
+                        if let Some(number) = number {
+                            shape_see(&shape, number);
+                        }
+                        number
+                    }
+                };
                 if let Some(shape) = shape {
-                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return placed_words(shape, address);
                 }
             }
@@ -903,7 +945,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes likewise); then the entries that are constant
+/// a hash table bucket; the shapes likewise); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -1061,13 +1103,24 @@ fn record(handle: u64, view: View) {
     #[cfg(windows)]
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         let [i, generation] = words_for(view.clone());
-        let words = [
-            VIEW_TAG,
-            i,
-            generation,
-            crate::records::describe(&view, i, generation),
-        ];
-        put_record(handle, words);
+        let mut word = crate::records::describe(&view, i, generation);
+        // Words 4 to 7 first: a shader that reads them never meets the new
+        // key beside an old record's. A buffer's range
+        // (`VICTORY_RECORD_RANGES`), else the places of its key
+        // (`VICTORY_RECORD_PLACES`).
+        match carry_ranges()
+            .then(|| crate::records::carried_range(&view))
+            .flatten()
+        {
+            Some((start, len)) => {
+                let (tail, high) =
+                    victory_shader::emit::record_range_words(i, generation, start, len);
+                word |= high;
+                put_record_range(handle, tail);
+            }
+            None => put_record_places(handle, i, generation),
+        }
+        put_record(handle, [VIEW_TAG, i, generation, word]);
         mirror(handle);
         return;
     }
@@ -1082,6 +1135,40 @@ fn record(handle: u64, view: View) {
 #[cfg(windows)]
 pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
     unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+}
+
+/// Words 4 and 5 of the view record at `handle` (a 32-byte slot): where the
+/// table of the views' slots holds its key `(i, generation)`
+/// ([`victory_shader::emit::record_place_offsets`]). A function of the key:
+/// every copy of the record (the title copies descriptors whole) stays right.
+#[cfg(windows)]
+pub(crate) fn put_record_places(handle: u64, i: u32, generation: u32) {
+    let places = victory_shader::emit::record_place_offsets(i, generation);
+    let at = handle + u64::from(victory_shader::emit::RECORD_PLACES_AT);
+    unsafe { (at as *mut [u32; 2]).write_unaligned(places) };
+}
+
+/// Words 4 to 7 of the view record at `handle` (a 32-byte slot): the range
+/// of its buffer view and its key
+/// ([`victory_shader::emit::record_range_words`]). A function of the key
+/// and its view: every whole copy of the record stays right, and a shader
+/// tells words a copy of half of another record left there by the key.
+#[cfg(windows)]
+pub(crate) fn put_record_range(handle: u64, tail: [u32; 4]) {
+    let at = handle + u64::from(victory_shader::emit::RECORD_RANGE_AT);
+    unsafe { (at as *mut [u32; 4]).write_unaligned(tail) };
+}
+
+/// Whether view records carry their buffers' ranges
+/// ([`victory_shader::emit::records_carry_ranges`]; a test's thread may say
+/// otherwise for itself).
+#[cfg(windows)]
+fn carry_ranges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::CARRY_RANGES_HERE.get() {
+        return on;
+    }
+    victory_shader::emit::records_carry_ranges()
 }
 
 #[cfg(windows)]
@@ -1572,6 +1659,78 @@ mod tests {
         assert_eq!(view(s3), view(s1));
         assert_eq!(view(at(0) + 8), None);
         heap[0] = 0;
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        /// For a test's thread alone: whether records carry their
+        /// buffers' ranges ([`carry_ranges`]).
+        pub(super) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// With `VICTORY_RECORD_RANGES` a buffer view's record carries the range a
+    /// program finds for it in the host's table, and its key, where the places
+    /// of the key were; a whole copy keeps them. Constant buffer views (named
+    /// whole) and records made with it off carry the places as before.
+    #[cfg(windows)]
+    #[test]
+    fn buffer_records_carry_their_range_when_asked() {
+        use victory_shader::emit::{RECORD_RANGE_HIGH, RECORD_RANGE_MARK, record_place_offsets};
+        let null = std::ptr::null();
+        let slots = [0u64; 3 * 4];
+        let at = |k: u64| slots.as_ptr() as u64 + 32 * k;
+        // SAFETY: the slots are 32 bytes each in `slots`.
+        let words = |handle: u64| unsafe { *(handle as *const [u32; 8]) };
+        // A raw view of placed buffer memory: 0x40 dwords from dword 3.
+        // (Words 1 and 13 of a buffer's description are not part of its
+        // shape: 0, as the record gives them back.)
+        let resource: [u32; 14] = std::array::from_fn(|k| match k {
+            0 => 1,
+            1 | 13 => 0,
+            _ => 0x3a00 + k as u32,
+        });
+        let mut desc = [0u32; 16];
+        (desc[1], desc[2], desc[4], desc[6], desc[8]) = (1, 0x1688, 3, 0x40, 1);
+        let address = 0x32_2100_0000u64;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let start = address + 12;
+        CARRY_RANGES_HERE.set(Some(true));
+        create_placed_srv(null, &resource, &desc, at(0));
+        create_cbv(null, &[0x1000, 1, 256, 0], at(1));
+        CARRY_RANGES_HERE.set(Some(false));
+        create_placed_srv(null, &resource, &desc, at(2));
+        CARRY_RANGES_HERE.set(None);
+        let w = words(at(0));
+        assert_eq!(view(at(0)), Some(View::Placed(false, resource, desc)));
+        assert_eq!(
+            w[4..],
+            [start as u32, 0x100, w[1], w[2] ^ RECORD_RANGE_MARK],
+            "{w:x?}"
+        );
+        assert_eq!(w[3] >> RECORD_RANGE_HIGH & 0xFF, (start >> 32) as u32);
+        let c = words(at(1));
+        assert_eq!(
+            c[4..6],
+            record_place_offsets(c[1], c[2]),
+            "a constant buffer view"
+        );
+        let o = words(at(2));
+        assert_eq!(o[..3], w[..3]);
+        assert_eq!(
+            o[3],
+            w[3] & !(0xFF << RECORD_RANGE_HIGH),
+            "{:x} {:x}",
+            o[3],
+            w[3]
+        );
+        assert_eq!(
+            o[4..6],
+            record_place_offsets(o[1], o[2]),
+            "made with it off"
+        );
+        copy_simple(null, 1, at(2), at(0), 0);
+        assert_eq!(words(at(2)), w, "a whole copy");
     }
 
     /// Constant buffer views are named whole in their records: any address

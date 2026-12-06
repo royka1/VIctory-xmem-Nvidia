@@ -73,6 +73,25 @@ pub fn run(
     if execute && std::env::var_os("VICTORY_PREPARE").is_none_or(|v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    // `VICTORY_DLSS=<mode>`: DLSS does the title's upscaling. The title is
+    // switched to its FidelityFX upscaler at the mode's render scale, and the
+    // FidelityFX API is answered by us (before the import registry is made),
+    // its upscalings by DLSS. Streamline loads here, before the title runs.
+    #[cfg(windows)]
+    if execute
+        && fsr.is_none()
+        && let Some(scale) = victory_hle::modules::fidelityfx::dlss_scale()
+    {
+        let scale = scale.max(0.5);
+        // SAFETY: no title code has run; nothing reads these concurrently.
+        unsafe {
+            std::env::set_var("VICTORY_UPSCALER", "7");
+            if std::env::var_os("VICTORY_FFX_SCALE").is_none() {
+                std::env::set_var("VICTORY_FFX_SCALE", scale.to_string());
+            }
+        }
+        victory_hle::modules::fidelityfx::use_dlss();
+    }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
@@ -301,6 +320,15 @@ pub fn run(
             // SAFETY: the image stays mapped and nothing of it has run yet.
             unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         }
+    }
+    // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
+    // without it; upstream 2d1a3ec/24abbb2): the game's script tick hooked
+    // to take the player along.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
     // The title's streaming budget (after larp's --stream-budget): its pool
     // and category budgets lowered right after the pager's init. Off without

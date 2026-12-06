@@ -28,6 +28,14 @@
 //!   nearest on 620.73) but `zero` (toward zero), `nearest` (to nearest, ties
 //!   to even, as the console) or `clamp` (the host's, with an overflow of a
 //!   finite value kept at the largest half instead of infinity).
+//! - `VICTORY_SHADER_TUNE=<programs>[:<bits>]`: forms the translation has but
+//!   does not use on this host or by default, for these programs ([`tune`]):
+//!   1 the float forms of AMD hosts but `v_fract_f32`'s (`rdna_float`: a
+//!   legacy multiply as a product and one comparison, or the product alone
+//!   where no factor can be an infinity; min/max without -0's order; med3 as
+//!   min of max), 2 a console load's dwords read four a call
+//!   (`bitcode::opt::WIDE`), 4 raw view loads reused across blocks
+//!   (`bitcode::opt::DOM_LOADS`); no value: all of them.
 //! - `VICTORY_D16_TYPED=<programs>:float`: their 16-bit channels of typed
 //!   buffer views are not moved as integers (raw bits through a view of
 //!   `Unknown` format, which is undefined for a view of a float format and
@@ -134,6 +142,15 @@ pub(super) fn current(var: &'static str) -> Option<String> {
         return None;
     }
     value_for(var, &hash)
+}
+
+/// `VICTORY_SHADER_TUNE`'s bits for the program being translated (0: not named).
+pub(super) fn tune() -> u32 {
+    match current("VICTORY_SHADER_TUNE") {
+        None => 0,
+        Some(v) if v.is_empty() => 7,
+        Some(v) => v.trim().parse::<u32>().map_or(7, |b| b & 7),
+    }
 }
 
 /// The cache key part `VICTORY_RETRANSLATE` gives `container`, if any.

@@ -33,6 +33,8 @@ mod cores;
 pub(crate) mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod dlss;
+#[cfg(windows)]
 mod draw;
 pub(crate) mod dxgi;
 #[cfg(windows)]

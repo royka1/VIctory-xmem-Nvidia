@@ -2334,3 +2334,355 @@ fn two_lanes_a_thread_keep_each_lanes_lds_atomic_result() {
         eprintln!("lanes from {from} on: {on} values, each once");
     }
 }
+
+/// 64-bit mask operations as two console lanes a thread: a mask chosen by SCC
+/// (`s_cselect_b64`), its first lane (`s_ff1_i32_b64`), its count and the chosen mask as EXEC.
+/// Mask A is lanes l >= s0, mask B lanes l >= s1; s2 = 0 takes A. (Not `s_wqm_b64`: the
+/// lowering takes a whole-quad mask for every lane in any form of a program, which is right
+/// where it is EXEC around a sample and not for a count of it.)
+#[test]
+fn two_lanes_a_thread_choose_and_search_masks_as_the_console_does() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let sop2 = |op: u32, dst: u32, src0: u32, src1: u32| 0x8000_0000 | op << 23 | dst << 16 | src1 << 8 | src0;
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0),          // v_and_b32 v3, 63, v0
+        vop1(0x01, 8, k(0)),              // v_mov_b32 v8, 0
+        vopc(0xC3, 0, 3),                 // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x04, 12, VCC),              // s_mov_b64 s[12:13], vcc
+        vopc(0xC3, 1, 3),                 // v_cmp_le_u32 vcc, s1, v3
+        sop1(0x04, 14, VCC),              // s_mov_b64 s[14:15], vcc
+        0xBF06_0000 | k(0) << 8 | 2,      // s_cmp_eq_u32 s2, 0
+        sop2(0x0B, 16, 12, 14),           // s_cselect_b64 s[16:17], s[12:13], s[14:15]
+        sop1(0x14, 18, 16),               // s_ff1_i32_b64 s18, s[16:17]
+        sop1(0x10, 19, 16),               // s_bcnt1_i32_b64 s19, s[16:17]
+        sop1(0x04, 22, EXEC),             // s_mov_b64 s[22:23], exec
+        sop1(0x04, EXEC, 16),             // s_mov_b64 exec, s[16:17]
+        vop1(0x01, 8, k(1)),              // v_mov_b32 v8, 1
+        sop1(0x04, EXEC, 22),             // s_mov_b64 exec, s[22:23]
+        vop1(0x01, 9, 18),                // v_mov_b32 v9, s18
+        vop1(0x01, 10, 19),               // v_mov_b32 v10, s19
+    ];
+    w.extend(stores([9, 10, 8, 3]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for (a, b, pick) in [(0u32, 64u32, 0u32), (0, 64, 1), (1, 33, 0), (1, 33, 1), (31, 32, 0), (31, 32, 1), (37, 5, 0), (63, 62, 1), (64, 3, 0)] {
+        let from = if pick == 0 { a } else { b };
+        let want: Vec<u32> = (0..128u32)
+            .flat_map(|t| {
+                let lane = t & 63;
+                [
+                    if from < 64 { from } else { u32::MAX },
+                    64 - from.min(64),
+                    u32::from(lane >= from),
+                    lane,
+                ]
+            })
+            .collect();
+        let Some(got) = run_lanes(&shader, [a, b, pick, 0], 512) else { return };
+        eprintln!("masks from {a} and {b} on, the {} taken", if pick == 0 { "first" } else { "second" });
+        same_as_console(&got, &want);
+    }
+}
+
+/// Buffer atomics that return a value, as two console lanes a thread: every lane l >= s0 of
+/// the two console waves adds 1 to one counter in the buffer (`buffer_atomic_add` with glc)
+/// and keeps what it held. Each lane must get a value of its own, together 0..n; the lanes
+/// left out keep the value they had, and the counter ends at n.
+#[test]
+fn two_lanes_a_thread_keep_each_lanes_buffer_atomic_result() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0), // v_and_b32 v3, 63, v0 (the console lane)
+        vop1(0x01, 9, LIT),      // v_mov_b32 v9, 2048 (the counter, past the threads' words)
+        2048,
+        vop1(0x01, 4, k(1)),     // v_mov_b32 v4, 1
+        vop1(0x01, 8, 193),      // v_mov_b32 v8, -1 (what a lane left out keeps)
+        vopc(0xC3, 0, 3),        // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        0xE0C8_5000,
+        0x8002_0000 | 4 << 8 | 9, // buffer_atomic_add v4, v9, s[8:11], 0 offen glc
+        vop1(0x01, 8, v(4)),     // v_mov_b32 v8, v4
+        sop1(0x04, EXEC, 12),    // s_mov_b64 exec, s[12:13]
+    ];
+    w.extend(stores([8, 3, 8, 3]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for from in [0u32, 1, 31, 32, 33, 63, 64] {
+        let Some(got) = run_lanes(&shader, [from, 0, 0, 0], 516) else { return };
+        let on = 2 * (64 - from);
+        let mut seen: Vec<u32> = Vec::new();
+        for t in 0..128usize {
+            let (old, lane) = (got[4 * t], got[4 * t + 1]);
+            assert_eq!(lane, t as u32 & 63, "thread {t}: lane");
+            if lane >= from {
+                seen.push(old);
+            } else {
+                assert_eq!(old, u32::MAX, "lanes from {from} on, thread {t}: left out");
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..on).collect::<Vec<_>>(), "lanes from {from} on: each lane its own value");
+        assert_eq!(got[512], on, "lanes from {from} on: the counter");
+        eprintln!("lanes from {from} on: {on} values, each once");
+    }
+}
+
+/// Lane shuffles the ISA keeps inside a half of the wave, as two console lanes a thread: DPP
+/// row shifts and mirrors, DPP8, a DPP write to one row alone (row 2: the second copy's
+/// first), and `v_permlanex16` (the other row of the half). f(l) = 3 l + 1 of the thread.
+#[test]
+fn two_lanes_a_thread_shuffle_lanes_inside_their_halves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const DPP16: u32 = 0xFA;
+    const DPP8: u32 = 0xE9;
+    let row = |ctrl: u32, bound: u32, rows: u32| 6 | ctrl << 8 | bound << 19 | 0xF << 24 | rows << 28;
+    let reversed: u32 = (0..8).map(|i| (7 - i) << (3 * i)).sum();
+    let mut w = vop3(0x169, 6, v(0), k(3)).to_vec(); // v_mul_lo_u32 v6, v0, 3
+    w.extend([
+        vop2(0x25, 6, k(1), 6),     // v_add_nc_u32 v6, 1, v6
+        vop2(0x25, 8, DPP16, 6),    // v_add_nc_u32 v8, v6, v6 row_shr:1 bound_ctrl:0 (0 from outside the row)
+        row(0x111, 1, 0xF),
+        vop2(0x25, 9, DPP16, 6),    // v_add_nc_u32 v9, v6, v6 row_mirror
+        row(0x140, 0, 0xF),
+        vop2(0x25, 10, DPP8, 6),    // v_add_nc_u32 v10, v6, v6 dpp8:[7,6,5,4,3,2,1,0]
+        6 | reversed << 8,
+        vop1(0x01, 11, k(0)),       // v_mov_b32 v11, 0
+        vop1(0x01, 11, DPP16),      // v_mov_b32 v11, v6 quad_perm:[0,1,2,3] row_mask:0x4
+        row(0xE4, 0, 0x4),
+        sop1(0x03, 20, LIT),        // s_mov_b32 s20, 0x89ABCDEF (positions 0-7 take 15-8)
+        0x89AB_CDEF,
+        sop1(0x03, 21, LIT),        // s_mov_b32 s21, 0x01234567 (positions 8-15 take 7-0)
+        0x0123_4567,
+    ]);
+    let [a, b] = vop3(0x378, 12, v(6), 20); // v_permlanex16_b32 v12, v6, s20, s21
+    w.extend([a, b | 21 << 18]);
+    w.push(vop2(0x25, 8, v(12), 8)); // v_add_nc_u32 v8, v12, v8
+    w.extend(stores([8, 9, 10, 11]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    let f = |t: u32| 3 * t + 1;
+    let want: Vec<u32> = (0..128u32)
+        .flat_map(|t| {
+            let pos = t & 15;
+            let shifted = if pos >= 1 { f(t - 1) } else { 0 };
+            let other_row = f((t & !15 ^ 16) | (15 - pos));
+            [
+                f(t) + shifted + other_row,
+                f(t) + f(t ^ 15),
+                f(t) + f(t & !7 | (7 - (t & 7))),
+                if (t & 63) >> 4 == 2 { f(t) } else { 0 },
+            ]
+        })
+        .collect();
+    let Some(got) = run_lanes(&shader, [0, 0, 0, 0], 512) else { return };
+    same_as_console(&got, &want);
+}
+
+/// Lane reads with SCC still wanted after them, as two console lanes a thread, with lanes
+/// l >= s0 of each wave in EXEC: `v_readlane` of the lane in s1, `v_readfirstlane`,
+/// `s_ff1_i32_b64` of EXEC, and then a choice by the SCC set before them (s2 = 0).
+#[test]
+fn two_lanes_a_thread_read_lanes_and_keep_scc() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let sop2 = |op: u32, dst: u32, src0: u32, src1: u32| 0x8000_0000 | op << 23 | dst << 16 | src1 << 8 | src0;
+    let mut w = vop3(0x169, 6, v(0), k(3)).to_vec(); // v_mul_lo_u32 v6, v0, 3
+    w.extend([
+        vop2(0x25, 6, k(1), 6),      // v_add_nc_u32 v6, 1, v6
+        vop2(0x1B, 3, k(63), 0),     // v_and_b32 v3, 63, v0
+        vopc(0xC3, 0, 3),            // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),         // s_and_saveexec_b64 s[12:13], vcc
+        0xBF06_0000 | k(0) << 8 | 2, // s_cmp_eq_u32 s2, 0
+    ]);
+    w.extend(vop3(0x360, 14, v(6), 1)); // v_readlane_b32 s14, v6, s1
+    w.extend([
+        vop1(0x02, 15, v(6)),        // v_readfirstlane_b32 s15, v6
+        sop1(0x14, 17, EXEC),        // s_ff1_i32_b64 s17, exec
+        sop2(0x0A, 16, k(1), k(0)),  // s_cselect_b32 s16, 1, 0
+        sop1(0x04, EXEC, 12),        // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 9, 14),           // v_mov_b32 v9, s14
+        vop1(0x01, 10, 15),          // v_mov_b32 v10, s15
+        vop1(0x01, 11, 16),          // v_mov_b32 v11, s16
+        vop1(0x01, 8, 17),           // v_mov_b32 v8, s17
+    ]);
+    w.extend(stores([9, 10, 11, 8]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for (from, lane, zero) in [(0u32, 0u32, 0u32), (0, 31, 1), (5, 32, 0), (31, 63, 7), (32, 40, 0), (33, 7, 0), (63, 33, 2), (64, 62, 0)] {
+        let want: Vec<u32> = (0..128u32)
+            .flat_map(|t| {
+                let base = t & !63;
+                [
+                    3 * (base + lane) + 1,
+                    3 * (base + if from < 64 { from } else { 0 }) + 1,
+                    u32::from(zero == 0),
+                    if from < 64 { from } else { u32::MAX },
+                ]
+            })
+            .collect();
+        let Some(got) = run_lanes(&shader, [from, lane, zero, 0], 512) else { return };
+        eprintln!("lanes from {from} on, lane {lane} read, s2 {zero}");
+        same_as_console(&got, &want);
+    }
+}
+
+/// `s_andn2_wrexec_b64` as two console lanes a thread: with lanes l >= s0 in EXEC and mask B
+/// lanes l >= s1, EXEC and the result become B without EXEC's lanes (s1 <= l < s0).
+#[test]
+fn two_lanes_a_thread_write_exec_from_a_mask_without_it() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0), // v_and_b32 v3, 63, v0
+        vop1(0x01, 8, k(0)),     // v_mov_b32 v8, 0
+        vopc(0xC3, 1, 3),        // v_cmp_le_u32 vcc, s1, v3
+        sop1(0x04, 14, VCC),     // s_mov_b64 s[14:15], vcc
+        vopc(0xC3, 0, 3),        // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        sop1(0x3A, 16, 14),      // s_andn2_wrexec_b64 s[16:17], s[14:15]
+        vop1(0x01, 8, k(1)),     // v_mov_b32 v8, 1
+        sop1(0x10, 19, 16),      // s_bcnt1_i32_b64 s19, s[16:17]
+        sop1(0x04, EXEC, 12),    // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 10, 19),      // v_mov_b32 v10, s19
+    ];
+    w.extend(stores([8, 10, 3, 8]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for (a, b) in [(64u32, 0u32), (40, 3), (32, 31), (33, 32), (20, 5), (5, 20), (0, 0), (64, 64), (63, 1)] {
+        let (a64, b64) = (a.min(64), b.min(64));
+        let want: Vec<u32> = (0..128u32)
+            .flat_map(|t| {
+                let lane = t & 63;
+                let inside = u32::from(lane >= b && lane < a);
+                [inside, a64.saturating_sub(b64), lane, inside]
+            })
+            .collect();
+        let Some(got) = run_lanes(&shader, [a, b, 0, 0], 512) else { return };
+        eprintln!("EXEC from {a} on, the mask from {b} on");
+        same_as_console(&got, &want);
+    }
+}
+
+/// A wave reduction as the console compiler expands it (a whole-wave section), as two console
+/// lanes a thread, where its steps run as they are: every lane on (`s_or_saveexec -1`), the
+/// identity into the lanes that were off (`v_cndmask`), sums along each row by DPP shifts, the
+/// other row's total by `v_permlanex16` (fetching lanes that were off), the four rows' totals
+/// by `v_readlane`. Lanes l >= s0 of each wave are on; f(t) = 3 t + 1.
+#[test]
+fn two_lanes_a_thread_run_a_whole_wave_reduction_as_it_is() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const DPP16: u32 = 0xFA;
+    let sop2 = |op: u32, dst: u32, src0: u32, src1: u32| 0x8000_0000 | op << 23 | dst << 16 | src1 << 8 | src0;
+    let shr = |n: u32| [vop2(0x25, 2, DPP16, 2), 2 | (0x110 + n) << 8 | 1 << 19 | 0xF << 24 | 0xF << 28];
+    let mut w = vop3(0x169, 6, v(0), k(3)).to_vec(); // v_mul_lo_u32 v6, v0, 3
+    w.extend([
+        vop2(0x25, 6, k(1), 6),  // v_add_nc_u32 v6, 1, v6
+        vop2(0x1B, 3, k(63), 0), // v_and_b32 v3, 63, v0
+        vop1(0x01, 8, 193),      // v_mov_b32 v8, -1
+        vopc(0xC3, 0, 3),        // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        sop1(0x25, 4, 193),      // s_or_saveexec_b64 s[4:5], -1
+        0xD501_0002,
+        k(0) | v(6) << 9 | 4 << 18, // v_cndmask_b32 v2, 0, v6, s[4:5]
+    ]);
+    for n in [1, 2, 4, 8] {
+        w.extend(shr(n)); // v_add_nc_u32 v2, v2, v2 row_shr:n bound_ctrl:0
+    }
+    w.extend([
+        vop1(0x01, 9, v(2)), // v_mov_b32 v9, v2 (the sums along the row)
+        0xD778_0000 | 9 << 11 | 10,
+        v(2) | 193 << 9 | 193 << 18, // v_permlanex16_b32 v10, v2, -1, -1 (lane 15 of the other row)
+    ]);
+    for (s, lane) in [(14, 15), (15, 31), (16, 47), (17, 63)] {
+        w.extend(vop3(0x360, s, v(2), k(lane))); // v_readlane_b32 s, v2, lane
+    }
+    w.extend([
+        sop2(0x00, 14, 14, 15), // s_add_u32 s14, s14, s15
+        sop2(0x00, 16, 16, 17), // s_add_u32 s16, s16, s17
+        sop2(0x00, 14, 14, 16), // s_add_u32 s14, s14, s16
+        sop1(0x04, EXEC, 4),    // s_mov_b64 exec, s[4:5]
+        vop1(0x01, 8, 14),      // v_mov_b32 v8, s14
+        sop1(0x04, EXEC, 12),   // s_mov_b64 exec, s[12:13]
+    ]);
+    w.extend(stores([8, 9, 10, 3]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    let f = |t: u32| 3 * t + 1;
+    for from in [0u32, 1, 15, 16, 17, 31, 32, 33, 48, 63, 64] {
+        let on = |t: u32| t & 63 >= from;
+        let sum = |a: u32, b: u32| (a..b).filter(|&t| on(t)).map(f).sum::<u32>();
+        let want: Vec<u32> = (0..128u32)
+            .flat_map(|t| {
+                let (base, row, other) = (t & !63, t & !15, t & !15 ^ 16);
+                [
+                    if on(t) { sum(base, base + 64) } else { u32::MAX },
+                    sum(row, t + 1),
+                    sum(other, other + 16),
+                    t & 63,
+                ]
+            })
+            .collect();
+        let Some(got) = run_lanes(&shader, [from, 0, 0, 0], 512) else { return };
+        eprintln!("lanes from {from} on");
+        same_as_console(&got, &want);
+    }
+}
+
+/// An EXEC branch with the saveexec's SCC still read after it, as two console lanes a thread: lanes
+/// l >= s0 go into EXEC (`s_and_saveexec_b64`), `s_cbranch_execz` skips a move when none are, and a
+/// later `s_cselect_b32` takes the saveexec's SCC (some lane of the console wave in EXEC).
+#[test]
+fn two_lanes_a_thread_keep_the_saveexecs_scc_over_an_exec_branch() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let sop2 = |op: u32, dst: u32, src0: u32, src1: u32| 0x8000_0000 | op << 23 | dst << 16 | src1 << 8 | src0;
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0), // v_and_b32 v3, 63, v0
+        vop1(0x01, 8, k(0)),     // v_mov_b32 v8, 0
+        vopc(0xC3, 0, 3),        // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        sopp(8, 1),              // s_cbranch_execz +1
+        vop1(0x01, 8, k(1)),     // v_mov_b32 v8, 1
+        sop2(0x0A, 16, k(1), k(0)), // s_cselect_b32 s16, 1, 0 (the saveexec's SCC)
+        sop1(0x04, EXEC, 12),    // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 9, 16),       // v_mov_b32 v9, s16
+    ];
+    w.extend(stores([8, 9, 3, 8]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    for from in [0u32, 1, 31, 32, 33, 63, 64] {
+        let want: Vec<u32> = (0..128u32)
+            .flat_map(|t| {
+                let lane = t & 63;
+                [u32::from(lane >= from), u32::from(from < 64), lane, u32::from(lane >= from)]
+            })
+            .collect();
+        let Some(got) = run_lanes(&shader, [from, 0, 0, 0], 512) else { return };
+        eprintln!("lanes from {from} on");
+        same_as_console(&got, &want);
+    }
+}
+
+/// 64-bit float sums as two console lanes a thread (`v_add_f64` on register pairs, a constant, and
+/// a reduction step: each half of a double moved from the lane before in the row by DPP, then added).
+/// Lane l holds d(l) = 2 + l / 512 (exact in a double).
+#[test]
+fn two_lanes_a_thread_add_doubles() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const DPP16: u32 = 0xFA;
+    let shr1 = |dst: u32, src: u32| [vop1(0x01, dst, DPP16), src | 0x111 << 8 | 1 << 19 | 0xF << 24 | 0xF << 28];
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0),           // v_and_b32 v3, 63, v0 (the console lane)
+        vop2(0x1A, 5, k(10), 3),           // v_lshlrev_b32 v5, 10, v3
+        vop2(0x1C, 5, LIT, 5), 0x4000_0000, // v_or_b32 v5, 0x40000000, v5 (hi of 2 + l/512)
+        vop1(0x01, 4, k(0)),               // v_mov_b32 v4, 0
+    ];
+    w.extend(vop3(0x164, 8, v(4), v(4)));  // v_add_f64 v[8:9], v[4:5], v[4:5]
+    w.extend(vop3(0x164, 10, 242, v(4)));  // v_add_f64 v[10:11], 1.0, v[4:5]
+    w.extend(shr1(6, 4));                  // v_mov_b32 v6, v4 row_shr:1 bound_ctrl:0
+    w.extend(shr1(7, 5));                  // v_mov_b32 v7, v5 row_shr:1 bound_ctrl:0
+    w.extend(vop3(0x164, 12, v(4), v(6))); // v_add_f64 v[12:13], v[4:5], v[6:7]
+    w.extend(stores([9, 11, 12, 13]));
+    let shader = two_lanes(&native_of(&w, true, 128));
+    let d = |l: u32| 2.0 + f64::from(l) / 512.0;
+    let want: Vec<u32> = (0..128u32)
+        .flat_map(|t| {
+            let lane = t & 63;
+            let prev = if t & 15 == 0 { 0.0 } else { d((t - 1) & 63) };
+            let s = (d(lane) + prev).to_bits();
+            [((2.0 * d(lane)).to_bits() >> 32) as u32, ((1.0 + d(lane)).to_bits() >> 32) as u32, s as u32, (s >> 32) as u32]
+        })
+        .collect();
+    let Some(got) = run_lanes(&shader, [0, 0, 0, 0], 512) else { return };
+    same_as_console(&got, &want);
+}

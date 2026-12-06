@@ -49,6 +49,53 @@
 #define ALIAS_SPACE 0x80000000u
 #define ALIAS_HIDDEN 0x40000000u
 #define ALIAS_REVEAL 0x20000000u
+/* Shown to the card only, over whatever the processor has there: the card's
+ * pages of the range are bound to this memory (a copy in the card's own
+ * memory) while the processor keeps its own. Unmapped with the same bit. */
+#define ALIAS_CARD 0x10000000u
+/* (VICTORY_BIND_AHEAD=1) Shown to the card at its mapping without the card
+ * having asked for it yet: its binds go on a queue of their own that
+ * submissions do not wait for (bind_ahead). */
+#define ALIAS_AHEAD 0x08000000u
+/* VICTORY_BIND_AHEAD_SLACK_MS (default 33, about a frame): a submission waits
+ * for the early binds sent that long before it or longer. Not every reader of
+ * early-bound pages is told (ALIAS_NEEDED: a shader's own addresses, views
+ * picked by worked-out indices): with no limit, objects' vertices and the sky
+ * were read unbound for a moment (the user, 2026-12-06). */
+static int64_t
+ahead_slack_ns(void)
+{
+   static int64_t ns = -1;
+   if (ns < 0) {
+      const char *e = getenv("VICTORY_BIND_AHEAD_SLACK_MS");
+      ns = (e && *e ? atoll(e) : 33) * 1000000ll;
+   }
+   return ns;
+}
+
+/* (VICTORY_BIND_AHEAD=1) The card is about to read the range: the next
+ * submission waits for the early binds there (alias_needed). */
+#define ALIAS_NEEDED 0x04000000u
+
+/* VICTORY_BIND_AHEAD=1 (an experiment): pages the title maps where the card
+ * may read later (ALIAS_AHEAD) are bound on a third queue of the layer's, and
+ * submissions wait only for the binds of the layer's own queue. In the
+ * intro's streaming scene the driver took up to 1.5 s over the binds, and
+ * every submission waited for all of them (~55 ms of card time a frame,
+ * 2026-12-06). Per page, binds, early binds and unbinds keep their order
+ * (ahead_pending, and each waits for the others' timelines). A submission
+ * that reads such a page before its bind is done reads what the card has
+ * there unbound. */
+static bool
+bind_ahead(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("VICTORY_BIND_AHEAD");
+      on = e && !strcmp(e, "1");
+   }
+   return on;
+}
 
 typedef struct {
    VkStructureType sType;
@@ -243,6 +290,7 @@ typedef struct Free {
    uint64_t *values; /* per queue, what must be reached first */
    uint32_t queues;
    uint64_t unbound; /* the early unbinds' timeline value to reach first */
+   uint64_t ahead;   /* the early binds' (bind_ahead) */
 } Free;
 
 typedef struct Range {
@@ -327,6 +375,16 @@ typedef struct Device {
    VkSemaphore unbound;
    uint64_t unbound_value;
    uint32_t *unbinding;
+   /* Early binds (bind_ahead): their queue, its timeline, the last value
+    * sent, per page the value of its early bind not yet followed by a bind of
+    * the layer's queue (which waits for it), and when each was sent. */
+   VkQueue ahead_queue;
+   VkSemaphore ahead;
+   uint64_t ahead_value, ahead_seen;
+   uint64_t ahead_need; /* the early binds' value the next submission waits for (ALIAS_NEEDED) */
+   uint64_t ahead_aged; /* the last early value waited for by age (ahead_slack_ns) */
+   uint32_t *ahead_pending;
+   int64_t ahead_sent[1024];
    int64_t bind_sent[1024];
    uint32_t bind_pages[1024]; /* ranges each sending bound (pages, joined where contiguous, in each window) */
    uint64_t bind_seen;
@@ -429,6 +487,8 @@ static struct {
    uint64_t space_start, space_end;
    Alias *aliases; /* sorted by start, not overlapping */
    size_t alias_count, alias_cap;
+   Alias twins[16]; /* shown to the card only (ALIAS_CARD), over the aliases */
+   uint32_t twin_count;
    Map pools;   /* VkDeviceMemory of victory's device -> Pool */
    Map ids;     /* pool id -> Pool */
    Map mirrors; /* fake VkDeviceMemory -> Mirror */
@@ -439,6 +499,7 @@ static struct {
    int64_t said;
    pthread_cond_t wake;  /* something for the card to be shown */
    bool pending, flusher, unbinder;
+   uint8_t *ahead_bits; /* per page of the title's space: its last change was a map ALIAS_AHEAD */
 } um = {.lock = PTHREAD_MUTEX_INITIALIZER, .next_id = 1, .wake = PTHREAD_COND_INITIALIZER};
 
 enum {
@@ -477,6 +538,13 @@ enum {
    C_EARLY_WANTED,     /* something shown there again, */
    C_EARLY_UNBOUND,    /* nothing bound there, */
    C_EARLY_CARD,       /* card memory there */
+   C_AHEAD_PAGES,      /* pages bound early (bind_ahead), */
+   C_AHEAD_RANGES,     /* in ranges, */
+   C_AHEAD_CALLS,      /* in sendings; */
+   C_AHEAD_LATE_MAX_NS, /* since the last line: the longest from an early bind's sending to a submission seeing it done */
+   C_AHEAD_WAITED,     /* binds of the layer's queue that waited for an early bind of their page */
+   C_AHEAD_NEEDED,     /* pages the card asked for while their early bind was pending */
+   C_AHEAD_AGED,       /* submissions that waited for early binds by their age */
 };
 #define BIND_TIMES 1024
 
@@ -603,6 +671,13 @@ stats(void)
        (unsigned long long)um.counts[C_EARLY_AGAIN], (unsigned long long)um.counts[C_EARLY_WANTED],
        (unsigned long long)um.counts[C_EARLY_UNBOUND], (unsigned long long)um.counts[C_EARLY_CARD]);
    um.counts[C_BIND_LATE_MAX_NS] = um.counts[C_BIND_LATE] = um.counts[C_BIND_BEHIND_MAX] = 0;
+   if (bind_ahead())
+      say(1, "binds ahead: %llu pages in %llu ranges, %llu sendings; since the last line done at most %.1f ms after sending; "
+             "%llu binds of the layer's queue waited for one; %llu pages asked for by the card waited for; %llu waits by age",
+          (unsigned long long)um.counts[C_AHEAD_PAGES], (unsigned long long)um.counts[C_AHEAD_RANGES],
+          (unsigned long long)um.counts[C_AHEAD_CALLS], um.counts[C_AHEAD_LATE_MAX_NS] / 1e6,
+          (unsigned long long)um.counts[C_AHEAD_WAITED], (unsigned long long)um.counts[C_AHEAD_NEEDED], (unsigned long long)um.counts[C_AHEAD_AGED]);
+   um.counts[C_AHEAD_LATE_MAX_NS] = 0;
    memory_line();
 }
 
@@ -698,8 +773,37 @@ alias_drop(uint64_t start, uint64_t end, bool reserve)
 }
 
 static void
+ahead_mark(uint64_t start, uint64_t end, uint8_t value)
+{
+   if (!um.ahead_bits || !um.space_end)
+      return;
+   if (start < um.space_start)
+      start = um.space_start;
+   if (end > um.space_end)
+      end = um.space_end;
+   if (start >= end)
+      return;
+   const uint64_t first = (start - um.space_start) / PAGE;
+   const uint64_t last = (end - um.space_start + PAGE - 1) / PAGE;
+   memset(um.ahead_bits + first, value, last - first);
+}
+
+static void dirty(uint64_t start, uint64_t end);
+
+/* A change the card is shown early (ALIAS_AHEAD): under um.lock. */
+static void
+dirty_ahead(uint64_t start, uint64_t end)
+{
+   dirty(start, end);
+   if (!um.ahead_bits && um.space_end)
+      um.ahead_bits = calloc((um.space_end - um.space_start) / PAGE, 1);
+   ahead_mark(start, end, 1);
+}
+
+static void
 dirty(uint64_t start, uint64_t end)
 {
+   ahead_mark(start, end, 0);
    for (uint32_t u = 0; u < um.user_count; u++) {
       Device *d = um.users[u];
       if (d->dirty_count) {
@@ -925,11 +1029,44 @@ alias_map(Device *d, Pool *pool, uint64_t offset, uint64_t size, uint64_t at, ui
    alias_insert_at(alias_first(at), a);
    if (slot)
       slot->refs--;
-   if (a.card)
-      dirty(at, at + size);
+   if (a.card) {
+      if ((prot & ALIAS_AHEAD) && bind_ahead())
+         dirty_ahead(at, at + size);
+      else
+         dirty(at, at + size);
+   }
    um.counts[C_MAPS]++;
    (void)d;
    return VK_SUCCESS;
+}
+
+static VkResult
+twin_map(Pool *pool, uint64_t offset, uint64_t size, uint64_t at)
+{
+   if (!size || ((offset | size | at) & (PAGE - 1)) || offset + size > pool->size || um.twin_count == 16)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   for (uint32_t t = 0; t < um.twin_count; t++)
+      if (at < um.twins[t].start + um.twins[t].size && um.twins[t].start < at + size)
+         return VK_ERROR_MEMORY_MAP_FAILED;
+   um.twins[um.twin_count++] = (Alias){.start = at, .size = size, .offset = offset, .pool = pool, .card = true};
+   pool->aliases++;
+   dirty(at, at + size);
+   say(1, "card-only copy %#llx+%#llx", (unsigned long long)at, (unsigned long long)size);
+   return VK_SUCCESS;
+}
+
+static VkResult
+twin_unmap(uint64_t at)
+{
+   for (uint32_t t = 0; t < um.twin_count; t++)
+      if (um.twins[t].start == at) {
+         const Alias w = um.twins[t];
+         um.twins[t] = um.twins[--um.twin_count];
+         w.pool->aliases--;
+         dirty(w.start, w.start + w.size);
+         return VK_SUCCESS;
+      }
+   return VK_ERROR_MEMORY_MAP_FAILED;
 }
 
 static VkResult
@@ -945,6 +1082,35 @@ alias_reveal(uint64_t at, uint64_t size)
       a->card = true;
       dirty(a->start, a->start + a->size);
       um.counts[C_REVEALS]++;
+   }
+   return VK_SUCCESS;
+}
+
+/* The card is about to read [at, at + size): early binds there are waited for
+ * by the next submission (bind_ahead). */
+static VkResult
+alias_needed(uint64_t at, uint64_t size)
+{
+   if (!um.space_end || at < um.space_start || at + size > um.space_end)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   const uint64_t first = (at - um.space_start) / PAGE, last = (at + size - um.space_start + PAGE - 1) / PAGE;
+   for (uint32_t u = 0; u < um.user_count; u++) {
+      Device *d = um.users[u];
+      if (!d->ahead_pending)
+         continue;
+      for (uint64_t p = first; p < last; p++) {
+         const uint32_t v = d->ahead_pending[p];
+         if (!v)
+            continue;
+         if (v > d->ahead_need)
+            d->ahead_need = v;
+         d->ahead_pending[p] = 0;
+         um.counts[C_AHEAD_NEEDED]++;
+      }
+      if (d->ahead_need && um.flusher && !um.pending) {
+         um.pending = true;
+         pthread_cond_signal(&um.wake);
+      }
    }
    return VK_SUCCESS;
 }
@@ -1067,6 +1233,17 @@ static uint64_t
 page_wanted(uint64_t at)
 {
    const uint64_t end = at + PAGE;
+   for (uint32_t t = 0; t < um.twin_count; t++) {
+      const Alias *w = &um.twins[t];
+      if (w->start <= at && end <= w->start + w->size) {
+         const uint64_t base = w->offset + (at - w->start);
+         if ((base & (PAGE - 1)) || base + PAGE > w->pool->size) {
+            um.counts[C_UNALIGNED]++;
+            return 0;
+         }
+         return page_entry(w->pool, base / PAGE);
+      }
+   }
    Alias *best = NULL;
    uint64_t best_bytes = 0;
    int64_t best_base = 0;
@@ -1150,6 +1327,11 @@ frees_collect(Device *d)
          d->GetSemaphoreCounterValue(d->device, d->unbound, &value);
          done = value >= f->unbound;
       }
+      if (done && f->ahead) {
+         uint64_t value = 0;
+         d->GetSemaphoreCounterValue(d->device, d->ahead, &value);
+         done = value >= f->ahead;
+      }
       if (done) {
          d->FreeMemory(d->device, f->memory, NULL);
          free(f->values);
@@ -1160,8 +1342,70 @@ frees_collect(Device *d)
    d->free_count = kept;
 }
 
+/* One sending of `b` (in every window) on `queue`, signalling `signal` to
+ * `value` after the waits: the ranges sent, or -1 if the driver refused. No
+ * locks taken: the caller holds the queue's (d->bind_lock). */
+static long
+submit_binds(Device *d, const Window *windows, uint32_t window_count, Binds *b, VkQueue queue, VkSemaphore signal,
+             uint64_t value, uint32_t wait_count, const VkSemaphore *wsems, const uint64_t *wvals)
+{
+   if (!window_count || (!b->count && !wait_count))
+      return 0;
+   VkSparseBufferMemoryBindInfo *infos = calloc(window_count, sizeof(*infos));
+   VkSparseMemoryBind *all = calloc(b->count * window_count + 1, sizeof(*all));
+   uint32_t info_count = 0;
+   size_t n = 0;
+   for (uint32_t w = 0; w < window_count; w++) {
+      const Window *win = &windows[w];
+      VkSparseMemoryBind *first = &all[n];
+      uint32_t count = 0;
+      for (size_t i = 0; i < b->count; i++) {
+         const Bind *bind = &b->v[i];
+         const uint64_t from = bind->at > win->start ? bind->at : win->start;
+         const uint64_t to =
+            bind->at + bind->size < win->start + win->size ? bind->at + bind->size : win->start + win->size;
+         if (from >= to)
+            continue;
+         all[n++] = (VkSparseMemoryBind){
+            .resourceOffset = from - win->start,
+            .size = to - from,
+            .memory = bind->memory,
+            .memoryOffset = bind->memory ? bind->offset + (from - bind->at) : 0,
+         };
+         count++;
+      }
+      if (count)
+         infos[info_count++] = (VkSparseBufferMemoryBindInfo){win->buffer, count, first};
+   }
+   long sent = 0;
+   if (info_count || wait_count) { /* (none to bind: only the waits, for the timeline) */
+      VkTimelineSemaphoreSubmitInfo timeline = {
+         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+         .waitSemaphoreValueCount = wait_count,
+         .pWaitSemaphoreValues = wvals,
+         .signalSemaphoreValueCount = 1,
+         .pSignalSemaphoreValues = &value,
+      };
+      VkBindSparseInfo info = {
+         .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+         .pNext = &timeline,
+         .waitSemaphoreCount = wait_count,
+         .pWaitSemaphores = wsems,
+         .bufferBindCount = info_count,
+         .pBufferBinds = infos,
+         .signalSemaphoreCount = 1,
+         .pSignalSemaphores = &signal,
+      };
+      sent = d->QueueBindSparse(queue, 1, &info, VK_NULL_HANDLE) ? -1 : (long)n;
+   }
+   free(all);
+   free(infos);
+   return sent;
+}
+
 static void
-send_binds_after(Device *d, const Window *windows, uint32_t window_count, Binds *b, uint64_t after_unbound)
+send_binds_after(Device *d, const Window *windows, uint32_t window_count, Binds *b, uint64_t after_unbound,
+                 uint64_t after_ahead)
 {
    if (!b->count || !window_count)
       return;
@@ -1199,22 +1443,29 @@ send_binds_after(Device *d, const Window *windows, uint32_t window_count, Binds 
       pthread_mutex_unlock(&um.lock);
       const uint64_t value = d->bound_value + 1;
       /* (what was bound there before is being taken off on the unbinds' queue) */
-      const bool wait = after_unbound && d->unbound;
+      /* (and early binds of the pages, bind_ahead) */
+      VkSemaphore wsems[2];
+      uint64_t wvals[2];
+      uint32_t wait = 0;
+      if (after_unbound && d->unbound)
+         wsems[wait] = d->unbound, wvals[wait++] = after_unbound;
+      if (after_ahead && d->ahead)
+         wsems[wait] = d->ahead, wvals[wait++] = after_ahead;
       __atomic_store_n(&d->bind_sent[value % BIND_TIMES], now_ns(), __ATOMIC_RELAXED);
       __atomic_store_n(&d->bind_pages[value % BIND_TIMES], (uint32_t)n, __ATOMIC_RELAXED);
       um.counts[C_RANGES] += n;
       VkTimelineSemaphoreSubmitInfo timeline = {
          .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-         .waitSemaphoreValueCount = wait ? 1 : 0,
-         .pWaitSemaphoreValues = &after_unbound,
+         .waitSemaphoreValueCount = wait,
+         .pWaitSemaphoreValues = wvals,
          .signalSemaphoreValueCount = 1,
          .pSignalSemaphoreValues = &value,
       };
       VkBindSparseInfo info = {
          .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
          .pNext = &timeline,
-         .waitSemaphoreCount = wait ? 1 : 0,
-         .pWaitSemaphores = &d->unbound,
+         .waitSemaphoreCount = wait,
+         .pWaitSemaphores = wsems,
          .bufferBindCount = info_count,
          .pBufferBinds = infos,
          .signalSemaphoreCount = 1,
@@ -1236,7 +1487,8 @@ send_binds_after(Device *d, const Window *windows, uint32_t window_count, Binds 
 static void
 send_binds_to(Device *d, const Window *windows, uint32_t window_count, Binds *b)
 {
-   send_binds_after(d, windows, window_count, b, 0);
+   /* (after every early bind sent: these may unbind or bind any page) */
+   send_binds_after(d, windows, window_count, b, 0, d->ahead_value);
 }
 
 /* Under um.lock, which it lets go while the driver takes the binds. */
@@ -1348,12 +1600,15 @@ flush(Device *d)
    residency_log(d);
    if (d->free_count)
       frees_collect(d);
-   if (!d->dirty_count || !d->window_count || !d->table)
+   if ((!d->dirty_count && !d->ahead_need && d->ahead_value <= d->ahead_aged) || !d->window_count || !d->table)
       return;
    const int64_t t0 = now_ns();
    qsort(d->dirty, d->dirty_count, sizeof(*d->dirty), range_order);
-   Binds binds = {0};
-   uint64_t done = 0, after_unbound = 0;
+   Binds binds = {0}, early = {0};
+   uint64_t done = 0, after_unbound = 0, early_after_unbound = 0, after_ahead = 0;
+   const bool split = d->ahead_queue && um.ahead_bits;
+   if (split && !d->ahead_pending)
+      d->ahead_pending = calloc((um.space_end - um.space_start) / PAGE, sizeof(*d->ahead_pending));
    for (uint32_t i = 0; i < d->dirty_count; i++) {
       uint64_t start = d->dirty[i].start & ~(PAGE - 1);
       uint64_t end = (d->dirty[i].end + PAGE - 1) & ~(PAGE - 1);
@@ -1378,24 +1633,111 @@ flush(Device *d)
          VkDeviceMemory memory = pool ? import_into(d, pool) : VK_NULL_HANDLE;
          if (!memory)
             continue;
+         const uint64_t idx = (at - um.space_start) / PAGE;
+         const bool is_early = split && d->ahead_pending && um.ahead_bits[idx];
+         if (split)
+            um.ahead_bits[idx] = 0;
          if (d->unbinding) {
-            uint32_t *u = &d->unbinding[(at - um.space_start) / PAGE];
+            uint32_t *u = &d->unbinding[idx];
             if (*u) {
-               if (*u > after_unbound)
-                  after_unbound = *u;
+               uint64_t *after = is_early ? &early_after_unbound : &after_unbound;
+               if (*u > *after)
+                  *after = *u;
                *u = 0;
             }
          }
+         if (!is_early && d->ahead_pending && d->ahead_pending[idx]) {
+            if (d->ahead_pending[idx] > after_ahead)
+               after_ahead = d->ahead_pending[idx];
+            d->ahead_pending[idx] = 0;
+            um.counts[C_AHEAD_WAITED]++;
+         }
          *slot = want;
-         binds_add(&binds, at, memory, ((want & 0xffffffffu) - 1) * PAGE);
-         um.counts[C_BINDS]++;
+         binds_add(is_early ? &early : &binds, at, memory, ((want & 0xffffffffu) - 1) * PAGE);
+         um.counts[is_early ? C_AHEAD_PAGES : C_BINDS]++;
       }
       if (end > done)
          done = end;
    }
    d->dirty_count = 0;
-   send_binds_after(d, d->windows, d->window_count, &binds, after_unbound);
+   if (d->ahead_queue && d->ahead_value > d->ahead_aged) {
+      /* the early binds sent a frame ago or more, unless done */
+      uint64_t done_value = 0;
+      d->GetSemaphoreCounterValue(d->device, d->ahead, &done_value);
+      if (done_value > d->ahead_aged)
+         d->ahead_aged = done_value;
+      const int64_t limit = now_ns() - ahead_slack_ns();
+      uint64_t aged = d->ahead_aged;
+      uint64_t v = d->ahead_value > aged + BIND_TIMES - 1 ? d->ahead_value - BIND_TIMES + 1 : aged + 1;
+      for (; v <= d->ahead_value && d->ahead_sent[v % BIND_TIMES] <= limit; v++)
+         aged = v;
+      if (aged > d->ahead_aged) {
+         if (aged > after_ahead)
+            after_ahead = aged;
+         d->ahead_aged = aged;
+         um.counts[C_AHEAD_AGED]++;
+      }
+   }
+   if (d->ahead_need > after_ahead)
+      after_ahead = d->ahead_need;
+   d->ahead_need = 0;
+   if (!early.count && !after_ahead) {
+      send_binds_after(d, d->windows, d->window_count, &binds, after_unbound, 0);
+   } else {
+      /* Both sendings under the queues' lock, taken before um.lock is let go
+       * (as send_binds_after): their values are worked out here. */
+      pthread_mutex_lock(&d->bind_lock);
+      const uint64_t value = binds.count || after_ahead ? d->bound_value + 1 : d->bound_value;
+      const uint64_t early_value = early.count ? d->ahead_value + 1 : d->ahead_value;
+      for (size_t i = 0; i < early.count; i++)
+         for (uint64_t p = early.v[i].at; p < early.v[i].at + early.v[i].size; p += PAGE)
+            d->ahead_pending[(p - um.space_start) / PAGE] = (uint32_t)early_value;
+      pthread_mutex_unlock(&um.lock);
+      if (binds.count || after_ahead) {
+         VkSemaphore sems[2];
+         uint64_t vals[2];
+         uint32_t n = 0;
+         if (after_unbound && d->unbound)
+            sems[n] = d->unbound, vals[n++] = after_unbound;
+         if (after_ahead)
+            sems[n] = d->ahead, vals[n++] = after_ahead;
+         __atomic_store_n(&d->bind_sent[value % BIND_TIMES], now_ns(), __ATOMIC_RELAXED);
+         const long r = submit_binds(d, d->windows, d->window_count, &binds, d->bind_queue, d->bound, value, n, sems, vals);
+         __atomic_store_n(&d->bind_pages[value % BIND_TIMES], (uint32_t)(r > 0 ? r : 0), __ATOMIC_RELAXED);
+         if (r >= 0) {
+            d->bound_value = value;
+            um.counts[C_RANGES] += r;
+            um.counts[C_BIND_CALLS]++;
+         } else {
+            say(0, "the card's view of title memory not changed");
+         }
+      }
+      if (early.count) {
+         /* after the binds sent so far (of the same pages, maybe) and the
+          * unbinds of its pages */
+         VkSemaphore sems[2];
+         uint64_t vals[2];
+         uint32_t n = 0;
+         if (early_after_unbound && d->unbound)
+            sems[n] = d->unbound, vals[n++] = early_after_unbound;
+         if (d->bound_value)
+            sems[n] = d->bound, vals[n++] = d->bound_value;
+         d->ahead_sent[early_value % BIND_TIMES] = now_ns();
+         const long r =
+            submit_binds(d, d->windows, d->window_count, &early, d->ahead_queue, d->ahead, early_value, n, sems, vals);
+         if (r >= 0) {
+            d->ahead_value = early_value;
+            um.counts[C_AHEAD_RANGES] += r;
+            um.counts[C_AHEAD_CALLS]++;
+         } else {
+            say(0, "the card's early view of title memory not changed");
+         }
+      }
+      pthread_mutex_unlock(&d->bind_lock);
+      pthread_mutex_lock(&um.lock);
+   }
    free(binds.v);
+   free(early.v);
    const uint64_t took = now_ns() - t0;
    um.counts[C_FLUSH_NS] += took;
    if (took > um.counts[C_FLUSH_MAX_NS])
@@ -1556,8 +1898,8 @@ release_unbinds(void)
          continue;
       }
       /* after everything submitted until now, on every queue */
-      uint64_t *waits = calloc(d->queue_count + 1, sizeof(*waits));
-      VkSemaphore *sems = calloc(d->queue_count + 1, sizeof(*sems));
+      uint64_t *waits = calloc(d->queue_count + 2, sizeof(*waits));
+      VkSemaphore *sems = calloc(d->queue_count + 2, sizeof(*sems));
       uint32_t wait_count = 0;
       for (uint32_t q = 0; q < d->queue_count; q++) {
          if (!d->queues[q].value)
@@ -1569,6 +1911,11 @@ release_unbinds(void)
       if (d->bound_value) {
          sems[wait_count] = d->bound;
          waits[wait_count++] = d->bound_value;
+      }
+      /* (and the early binds) */
+      if (d->ahead_value) {
+         sems[wait_count] = d->ahead;
+         waits[wait_count++] = d->ahead_value;
       }
       pthread_mutex_lock(&d->bind_lock);
       pthread_mutex_unlock(&um.lock);
@@ -1620,7 +1967,7 @@ pool_unbind(Pool *pool)
          d->free_cap = d->free_cap ? d->free_cap * 2 : 16;
          d->frees = realloc(d->frees, d->free_cap * sizeof(*d->frees));
       }
-      Free f = {.memory = pool->imports[i].memory, .queues = d->queue_count, .unbound = d->unbound_value};
+      Free f = {.memory = pool->imports[i].memory, .queues = d->queue_count, .unbound = d->unbound_value, .ahead = d->ahead_value};
       f.values = calloc(d->queue_count ? d->queue_count : 1, sizeof(uint64_t));
       for (uint32_t q = 0; q < d->queue_count; q++)
          f.values[q] = d->queues[q].value;
@@ -1912,7 +2259,8 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
          if (q < count) {
             if (queues[q].queueCount < families[family].queueCount) {
                index = queues[q].queueCount;
-               extra = families[family].queueCount - index >= 2 ? 2 : 1;
+               const uint32_t room = families[family].queueCount - index, wanted = bind_ahead() ? 3 : 2;
+               extra = room >= wanted ? wanted : room >= 2 ? 2 : 1;
                priorities = calloc(index + extra, sizeof(float));
                memcpy(priorities, queues[q].pQueuePriorities, index * sizeof(float));
                for (uint32_t k = 0; k < extra; k++)
@@ -1923,8 +2271,9 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
                card = false;
             }
          } else {
-            static const float ones[2] = {1.0f, 1.0f};
-            extra = families[family].queueCount >= 2 ? 2 : 1;
+            static const float ones[3] = {1.0f, 1.0f, 1.0f};
+            const uint32_t room = families[family].queueCount, wanted = bind_ahead() ? 3 : 2;
+            extra = room >= wanted ? wanted : room >= 2 ? 2 : 1;
             queues[count++] = (VkDeviceQueueCreateInfo){
                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                .queueFamilyIndex = family,
@@ -2128,6 +2477,15 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
          if (d->CreateSemaphore(*out, &sem, NULL, &d->unbound))
             d->unbind_queue = VK_NULL_HANDLE;
       }
+      if (d->bind_queue && extra >= 3 && bind_ahead()) {
+         d->GetDeviceQueue(*out, family, index + 2, &d->ahead_queue);
+         if (d->set_loader_data)
+            d->set_loader_data(*out, d->ahead_queue);
+         if (d->CreateSemaphore(*out, &sem, NULL, &d->ahead))
+            d->ahead_queue = VK_NULL_HANDLE;
+         say(1, "binds of what the card has not asked for yet go on a queue of their own (VICTORY_BIND_AHEAD)%s",
+             d->ahead_queue ? "" : ": not made");
+      }
    }
    {
       char uuid[33];
@@ -2157,6 +2515,11 @@ layer_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
    user_remove(d);
    if (d->bind_queue)
       d->QueueWaitIdle(d->bind_queue);
+   if (d->ahead_queue) {
+      pthread_mutex_lock(&d->bind_lock);
+      pthread_mutex_unlock(&d->bind_lock);
+      d->QueueWaitIdle(d->ahead_queue);
+   }
    if (d->unbind_queue) {
       /* (an early unbind being sent goes first: it waits on the queues' timelines) */
       pthread_mutex_lock(&d->bind_lock);
@@ -2326,6 +2689,11 @@ layer_FreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallb
    if (p) {
       map_take(&um.ids, p->id);
       /* As RADV does when a BO goes: its aliases go, and the card stops seeing it. */
+      for (uint32_t t = 0; t < um.twin_count;)
+         if (um.twins[t].pool == p)
+            twin_unmap(um.twins[t].start);
+         else
+            t++;
       for (size_t i = 0; i < um.alias_count;) {
          if (um.aliases[i].pool == p) {
             const uint64_t start = um.aliases[i].start, end = start + um.aliases[i].size;
@@ -2369,6 +2737,13 @@ alias_call(Device *d, VkDeviceMemory memory, uint64_t offset, uint64_t size, con
       }
    } else if (alias->protection & ALIAS_REVEAL) {
       r = alias_reveal(at, size);
+   } else if (alias->protection & ALIAS_NEEDED) {
+      r = alias_needed(at, size);
+   } else if (alias->protection & ALIAS_CARD) {
+      Pool *p = map_get(&um.pools, (uint64_t)memory);
+      if (size == VK_WHOLE_SIZE && p)
+         size = p->size - offset;
+      r = p ? twin_map(p, offset, size, at) : VK_ERROR_MEMORY_MAP_FAILED;
    } else {
       Pool *p = map_get(&um.pools, (uint64_t)memory);
       if (!p) {
@@ -2414,7 +2789,8 @@ layer_UnmapMemory2(VkDevice device, const VkMemoryUnmapInfo *info)
    const AliasInfo *alias = find(info->pNext, STYPE_MEMORY_ALIAS_INFO);
    if (alias && d->um) {
       pthread_mutex_lock(&um.lock);
-      VkResult r = alias_unmap((uintptr_t)alias->pAddress, alias->size);
+      VkResult r = alias->protection & ALIAS_CARD ? twin_unmap((uintptr_t)alias->pAddress)
+                                                   : alias_unmap((uintptr_t)alias->pAddress, alias->size);
       pthread_mutex_unlock(&um.lock);
       return r;
    }
@@ -2753,6 +3129,20 @@ count_wait(Device *d, uint64_t bound)
          }
       }
       d->bind_seen = reached;
+   }
+   if (d->ahead_queue) {
+      uint64_t early = 0;
+      if (!d->GetSemaphoreCounterValue(d->device, d->ahead, &early) && early > d->ahead_seen) {
+         uint64_t from = d->ahead_seen + 1;
+         if (early - from >= BIND_TIMES)
+            from = early - BIND_TIMES + 1;
+         for (uint64_t v = from; v <= early; v++) {
+            const int64_t late = t - d->ahead_sent[v % BIND_TIMES];
+            if (late > (int64_t)um.counts[C_AHEAD_LATE_MAX_NS])
+               um.counts[C_AHEAD_LATE_MAX_NS] = late;
+         }
+         d->ahead_seen = early;
+      }
    }
    if (reached < bound) {
       um.counts[C_WAITED]++;

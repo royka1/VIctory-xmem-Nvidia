@@ -82,6 +82,14 @@ fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || crate::host::late_met(wait)
 }
 
+/// Whether the title's queue `this` is a compute queue: its submissions go to
+/// the second host queue (`crate::host::side`).
+#[cfg(windows)]
+pub(crate) fn on_side(this: usize) -> bool {
+    const COMPUTE: u32 = 2;
+    crate::host::side::on() && this != 0 && queue(this as This).kind == COMPUTE
+}
+
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
     unsafe { &*this.cast::<Queue>() }

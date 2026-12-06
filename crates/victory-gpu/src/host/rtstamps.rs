@@ -38,6 +38,15 @@ pub(crate) enum Kind {
     /// The work between two of the title's barriers (`VICTORY_PASS_STAMPS=1`),
     /// kept by its first pipeline.
     Passes,
+    /// As [`Kind::Passes`], in a list the title records for its compute queue (not
+    /// counted among those).
+    ComputePasses,
+}
+
+thread_local! {
+    /// The list type of the title list whose calls this thread is translating now
+    /// (`crate::list::with_state`): 0 direct, 2 compute, 3 copy.
+    pub(crate) static LIST_KIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl Kind {
@@ -48,6 +57,7 @@ impl Kind {
             Kind::Other => "other dispatches",
             Kind::Draws => "draws",
             Kind::Passes => "passes between barriers",
+            Kind::ComputePasses => "passes in compute-queue lists",
         }
     }
 }
@@ -151,6 +161,8 @@ pub(crate) fn draw_before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
 /// A pass's stamps: what a list has open since its last barrier.
 struct Region {
     pair: usize,
+    /// Recorded for the title's compute queue.
+    compute: bool,
     pso: usize,
     name: String,
     /// When it opened: a pass still open in a later frame (its list was
@@ -186,6 +198,7 @@ pub(crate) fn pass_call(list: &ID3D12GraphicsCommandList, pso: usize, name: &str
             key,
             Region {
                 pair,
+                compute: LIST_KIND.get() == 2,
                 pso,
                 name: name.to_owned(),
                 frame: crate::frame::current(),
@@ -209,7 +222,8 @@ pub(crate) fn pass_cut(list: &ID3D12GraphicsCommandList) {
     if let Some(r) = region
         && r.frame == crate::frame::current()
     {
-        after_weighted(list, Some(r.pair), Kind::Passes, r.pso, &r.name, 1);
+        let kind = if r.compute { Kind::ComputePasses } else { Kind::Passes };
+        after_weighted(list, Some(r.pair), kind, r.pso, &r.name, 1);
     }
 }
 
@@ -263,8 +277,7 @@ pub(crate) fn port<'a>(
     let list = get();
     let tile = super::tiles::scope(list, label);
     let pair = if timed { start(list) } else { None };
-    (pair.is_some() || tile.is_some())
-        .then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
+    (pair.is_some() || tile.is_some()).then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
 }
 
 pub(crate) fn sample<'a>(
@@ -374,7 +387,55 @@ fn read(ring: &Ring, sums: &mut Sums, now: u64) {
 }
 
 /// For the frame-rate line: the sums since the last one, per frame.
+/// `VICTORY_DISPATCH_SIZES=<hash>,<hash>...`: the compute programs whose dispatches are
+/// counted (by the start of their container's hash, as the pipelines' names give it).
+fn sized_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::env::var("VICTORY_DISPATCH_SIZES")
+            .map(|v| v.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// By pipeline name: direct dispatches, their thread groups in all, the most groups of one,
+/// indirect dispatches, and the most commands one of those may run.
+static SIZES: Mutex<Option<HashMap<String, [u64; 5]>>> = Mutex::new(None);
+
+/// A dispatch of the pipeline `name`: of `groups` thread groups, or indirect with at most
+/// `groups` commands (`VICTORY_DISPATCH_SIZES`).
+pub(crate) fn sized(name: &str, groups: u64, indirect: bool) {
+    let names = sized_names();
+    if names.is_empty() || !names.iter().any(|h| name.contains(h.as_str())) {
+        return;
+    }
+    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = sizes.get_or_insert_with(HashMap::new).entry(name.to_owned()).or_default();
+    if indirect {
+        e[3] += 1;
+        e[4] = e[4].max(groups);
+    } else {
+        e[0] += 1;
+        e[1] += groups;
+        e[2] = e[2].max(groups);
+    }
+}
+
+fn sized_line(frames: f64) {
+    let taken = SIZES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for (name, [n, groups, most, indirect, commands]) in taken.into_iter().flatten() {
+        tracing::info!(
+            "dispatch sizes per frame: {:.1} direct dispatches of {:.0} thread groups each ({:.0} a frame, the largest {most}), {:.1} indirect ones (at most {commands} commands) {name}",
+            n as f64 / frames,
+            if n == 0 { 0.0 } else { groups as f64 / n as f64 },
+            groups as f64 / frames,
+            indirect as f64 / frames,
+        );
+    }
+}
+
 pub(crate) fn line(frames: f64) {
+    sized_line(frames);
     let Some(ring) = RING.get().and_then(Option::as_ref) else {
         return;
     };
@@ -390,6 +451,7 @@ pub(crate) fn line(frames: f64) {
         Kind::Other,
         Kind::Draws,
         Kind::Passes,
+        Kind::ComputePasses,
     ]
     .iter()
     .map(|k| {
@@ -407,7 +469,15 @@ pub(crate) fn line(frames: f64) {
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(20) {
+    // `VICTORY_STAMPS_TOP=<n>`: the n pipelines that cost most (20 if unset).
+    static TOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let most = *TOP.get_or_init(|| {
+        std::env::var("VICTORY_STAMPS_TOP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20)
+    });
+    for (pso, (kind, n, t)) in top.into_iter().take(most) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",

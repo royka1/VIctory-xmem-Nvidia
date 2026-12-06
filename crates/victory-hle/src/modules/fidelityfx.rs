@@ -29,6 +29,9 @@ use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
 
+/// `VICTORY_DLSS`: the API answered here, upscalings by DLSS.
+mod dlss;
+
 /// The PC build's upscaler, which has the five functions itself.
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
@@ -239,9 +242,26 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the host's FidelityFX serves the title's.
+/// Whether the host's FidelityFX, or DLSS, serves the title's.
 pub(crate) fn serving() -> bool {
-    HOST.get().is_some()
+    HOST.get().is_some() || DLSS.get().is_some()
+}
+
+/// `VICTORY_DLSS`: the title's FidelityFX upscaler served without AMD's
+/// files, its upscalings done by DLSS ([`dlss`]). Before the title's import
+/// registry is made.
+pub fn use_dlss() {
+    if DLSS.set(()).is_ok() {
+        victory_gpu::dlss::init();
+        tracing::info!("FidelityFX: the title's upscaler is served here, its upscalings by DLSS");
+    }
+}
+
+static DLSS: OnceLock<()> = OnceLock::new();
+
+/// `VICTORY_DLSS=<mode>`: the mode's render scale; `None` without it.
+pub fn dlss_scale() -> Option<f32> {
+    victory_gpu::dlss::asked().map(|a| a.mode.scale())
 }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
@@ -387,6 +407,9 @@ extern "C" fn ffxCreateContext(
     desc: *mut Header,
     memory: *const c_void,
 ) -> u32 {
+    if DLSS.get().is_some() {
+        return dlss::create(context, desc);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -478,6 +501,9 @@ extern "C" fn ffxCreateContext(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if DLSS.get().is_some() {
+        return dlss::destroy(context);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -516,12 +542,19 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if DLSS.get().is_some() {
+        // Key-value settings and debug messages of AMD's upscaler.
+        return OK;
+    }
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if DLSS.get().is_some() {
+        return dlss::query(context, desc);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -554,6 +587,9 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if DLSS.get().is_some() {
+        return dlss::dispatch(context, desc);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
