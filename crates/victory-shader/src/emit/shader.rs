@@ -15,6 +15,25 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The host's ray-tracing structures a program traces against with inline
+/// ray queries: root SRV `t<SLOT_RTAS + k>` in [`ROOT_CBV_SPACE`] for the
+/// program's k-th structure view, k below [`RTAS_VIEWS`]. Bound at every
+/// dispatch, since a structure's host address changes with each build
+/// (after larp's `emit/sites.rs`, GPL-3).
+pub const SLOT_RTAS: u8 = 248;
+pub const RTAS_VIEWS: u8 = 4;
+/// User data of kind `USER_RTAS + k` (the shader does not read it): its
+/// root parameter and dword name the table slot of the title's structure
+/// view whose host structure is bound at `t<SLOT_RTAS + k>`.
+/// Above every other kind and the high halves some take (`+ 1`):
+/// 0x100..=0x109 are taken.
+pub const USER_RTAS: u32 = 0x110;
+
+/// Whether root SRV `slot` is a host ray-tracing structure.
+pub fn is_rtas_slot(slot: u8) -> bool {
+    (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(&slot)
+}
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -296,6 +315,8 @@ pub(crate) mod flags {
     pub(crate) const ATOMIC_HEAP64: u64 = 1 << 32;
     pub(crate) const RESOURCE_HEAP: u64 = 1 << 30;
     pub(crate) const SAMPLER_HEAP: u64 = 1 << 31;
+    /// Inline ray queries.
+    pub(crate) const RAYTRACING_TIER_1_1: u64 = 1 << 25;
 }
 
 pub(crate) struct Types {
@@ -619,6 +640,80 @@ impl Shader {
         h
     }
 
+    /// The handle of the host ray-tracing structure `t<slot>` in
+    /// [`ROOT_CBV_SPACE`] ([`SLOT_RTAS`]), made in the entry block.
+    // (Used by the tests until the trace sites ask for it.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn rtas_handle(&mut self, slot: u8) -> V {
+        debug_assert!(is_rtas_slot(slot));
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // (shape 16: a ray-tracing structure)
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// An inline ray query in `block` against `structure` (a handle of
+    /// [`Shader::rtas_handle`]) of a ray whose every candidate is taken as
+    /// it comes (`flags` with FORCE_OPAQUE: no candidate to decide on):
+    /// `AllocateRayQuery`, `TraceRayInline`, `Proceed` until it is done,
+    /// then whether it committed a triangle and the committed t (0 where it
+    /// did not). Returns the block it ends in, the hit and the t.
+    // (Used by the tests until the trace sites ask for it.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ray_query_opaque(
+        &mut self,
+        block: usize,
+        structure: V,
+        flags: u32,
+        mask: u32,
+        origin: [V; 3],
+        tmin: V,
+        direction: [V; 3],
+        tmax: V,
+    ) -> (usize, V, V) {
+        let (i1, i32t, f32t, void) = (self.t.i1, self.t.i32, self.t.f32, self.t.void);
+        let flags = self.m.i32(flags);
+        let rq = self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let mask = self.m.i32(mask);
+        let mut args = vec![rq, structure, flags, mask];
+        args.extend(origin);
+        args.push(tmin);
+        args.extend(direction);
+        args.push(tmax);
+        self.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        let (walk, done) = (self.m.new_block(), self.m.new_block());
+        self.m.terminate(block, super::bitcode::Term::Br(walk));
+        let more = self.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        self.m.terminate(walk, super::bitcode::Term::CondBr(more, walk, done));
+        // CommittedStatus: 1 is COMMITTED_TRIANGLE_HIT.
+        let status = self.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let one = self.m.i32(1);
+        let hit = self.m.cmp(done, super::bitcode::pred::EQ, status, one);
+        // CommittedRayT (the ray's t max where nothing committed).
+        let t = self.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let zero = self.m.f32(0);
+        let t = self.m.select(done, hit, t, zero);
+        (done, hit, t)
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub(crate) fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -900,6 +995,19 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // A host ray-tracing structure: shape 16, its element type
+                    // (tag 0) i32 (4), as the HLSL compiler declares one.
+                    let (u, shape, extra) = if is_rtas_slot(slot) {
+                        let ty = self.m.named_struct(
+                            "struct.RaytracingAccelerationStructure",
+                            vec![self.t.i32],
+                        );
+                        let p = self.m.ptr(ty);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -907,16 +1015,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1190,6 +1298,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

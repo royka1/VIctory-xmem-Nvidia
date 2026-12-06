@@ -3,8 +3,7 @@
 //! given a translation key of their own ([`revision`]) so that they are
 //! translated anew without every other program.
 //!
-//! The transmission prefilter (`CS_AlphTransmissionPrefilterMip`,
-//! 2da4beb386509b77) had no 32-lane form before: its descriptor at a join
+//! The transmission prefilter (2da4beb386509b77) had no 32-lane form before: its descriptor at a join
 //! was "neither loaded nor built" while an edge only lanes that skip the
 //! access take stayed live, so it kept the 64-lane form NVIDIA refuses and
 //! was never run (the transmission buffer stayed empty: black squares at

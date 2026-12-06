@@ -1646,6 +1646,95 @@ fn publish(pages: &[usize]) {
     }
 }
 
+/// Placeholder reservations the runtime made for the title
+/// ([`title_placeholder_reserved`]), by start: their ends (bytes). A range
+/// freed or decommitted ([`title_memory_freed`]) leaves it, so it holds no
+/// more than placeholders (a block in one that is not committed is in a
+/// placeholder: a part mapped and unmapped again keeps it), maybe less.
+static NOTED_PLACEHOLDERS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Whether uncommitted blocks in the placeholders noted are taken as in a
+/// placeholder (`VICTORY_NOTED_PLACEHOLDERS=1`, off by default): the
+/// kernel's answer ([`placeholder`]) is not there under wine (its
+/// `NtQueryVirtualMemory` knows no class 7).
+fn noted_placeholders_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (The tests make placeholders as the runtime does, and say so.)
+    cfg!(test)
+        || *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_NOTED_PLACEHOLDERS").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!(
+                    "watch: the title's placeholders as noted at their reservation \
+                     (VICTORY_NOTED_PLACEHOLDERS=1)"
+                );
+            }
+            on
+        })
+}
+
+/// The runtime reserved `[at, at + len)` as a placeholder for the title.
+pub fn title_placeholder_reserved(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut noted = NOTED_PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    note_range(&mut noted, at, at.saturating_add(len));
+}
+
+/// `[from, to)` added to the ranges `noted`, joined with those it touches.
+fn note_range(noted: &mut BTreeMap<usize, usize>, mut from: usize, mut to: usize) {
+    let touching: Vec<(usize, usize)> = noted
+        .range(..=to)
+        .filter(|&(_, &end)| end >= from)
+        .map(|(&a, &b)| (a, b))
+        .collect();
+    for (a, b) in touching {
+        noted.remove(&a);
+        from = from.min(a);
+        to = to.max(b);
+    }
+    noted.insert(from, to);
+}
+
+/// `[from, to)` taken out of the ranges `noted`.
+fn forget_range(noted: &mut BTreeMap<usize, usize>, from: usize, to: usize) {
+    let overlapping: Vec<(usize, usize)> = noted
+        .range(..to)
+        .filter(|&(_, &end)| end > from)
+        .map(|(&a, &b)| (a, b))
+        .collect();
+    for (a, b) in overlapping {
+        noted.remove(&a);
+        if a < from {
+            noted.insert(a, from);
+        }
+        if b > to {
+            noted.insert(to, b);
+        }
+    }
+}
+
+/// Whether `[at, at + 1)` lies in a range of `noted`.
+fn in_noted(noted: &BTreeMap<usize, usize>, at: usize) -> bool {
+    noted
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(_, &end)| at < end)
+}
+
+/// Whether uncommitted `block` lies in a placeholder: as the kernel says
+/// ([`placeholder`]), or with `VICTORY_NOTED_PLACEHOLDERS=1` as noted at
+/// the reservation.
+fn in_placeholder(block: usize) -> bool {
+    placeholder(block)
+        || noted_placeholders_on()
+            && in_noted(
+                &NOTED_PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner()),
+                block * BLOCK,
+            )
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
@@ -2478,7 +2567,7 @@ fn protect_mapped(g: &Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if placeholder(block) {
+            if in_placeholder(block) {
                 g.held.insert(block);
             }
         }
@@ -2890,6 +2979,17 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    {
+        let mut noted = NOTED_PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !noted.is_empty() {
+            let end = if len != 0 {
+                at.saturating_add(len)
+            } else {
+                allocation_end(at, at).max(at + 1)
+            };
+            forget_range(&mut noted, at, end);
+        }
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -3337,6 +3437,7 @@ mod tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            super::title_placeholder_reserved(p, blocks * BLOCK);
             assert_ne!(p, 0);
             for block in 0..blocks - 1 {
                 assert_ne!(
@@ -3468,6 +3569,8 @@ mod tests {
         // SAFETY: our placeholders.
         unsafe {
             for block in 0..3 {
+                // (As the runtime frees the title's memory: told first.)
+                super::title_memory_freed(p + block * BLOCK, BLOCK);
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
@@ -3584,6 +3687,8 @@ mod tests {
         // SAFETY: our allocations.
         unsafe {
             for block in 0..3 {
+                // (As the runtime frees the title's memory: told first.)
+                super::title_memory_freed(p + block * BLOCK, BLOCK);
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
@@ -3614,6 +3719,8 @@ mod tests {
         // SAFETY: our placeholders.
         unsafe {
             for block in 0..3 {
+                // (As the runtime frees the title's memory: told first.)
+                super::title_memory_freed(p + block * BLOCK, BLOCK);
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
@@ -3784,6 +3891,7 @@ mod tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            super::title_placeholder_reserved(p, 3 * BLOCK);
             assert_ne!(p, 0);
             let section = CreateFileMappingW(
                 -1isize as _,
@@ -3851,6 +3959,8 @@ mod tests {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
             UnmapViewOfFile2(GetCurrentProcess(), middle, MEM_PRESERVE_PLACEHOLDER);
             for block in 0..3 {
+                // (As the runtime frees the title's memory: told first.)
+                super::title_memory_freed(p + block * BLOCK, BLOCK);
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
             windows_sys::Win32::Foundation::CloseHandle(section);
@@ -3880,6 +3990,7 @@ mod tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            super::title_placeholder_reserved(p, 3 * BLOCK);
             assert_ne!(p, 0);
             let section = CreateFileMappingW(
                 -1isize as _,
@@ -3935,6 +4046,8 @@ mod tests {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
             UnmapViewOfFile2(GetCurrentProcess(), second, MEM_PRESERVE_PLACEHOLDER);
             for block in 0..3 {
+                // (As the runtime frees the title's memory: told first.)
+                super::title_memory_freed(p + block * BLOCK, BLOCK);
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
             windows_sys::Win32::Foundation::CloseHandle(section);
@@ -4556,6 +4669,7 @@ mod many_askers_tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            super::title_placeholder_reserved(at, BLOCKS * PAGE);
             let section = CreateFileMappingW(
                 -1isize as _,
                 std::ptr::null(),
@@ -4586,9 +4700,9 @@ mod many_askers_tests {
         map(1);
         map(5);
         assert!(
-            super::placeholder(at / PAGE)
-                && super::placeholder(at / PAGE + 7)
-                && !super::placeholder(at / PAGE + 5)
+            super::in_placeholder(at / PAGE)
+                && super::in_placeholder(at / PAGE + 7)
+                && super::uncommitted_end(at / PAGE + 5) == at / PAGE + 5
         );
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
@@ -4635,7 +4749,7 @@ mod many_askers_tests {
         // A reservation of the ordinary kind is no placeholder.
         let plain =
             unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
-        assert!(!super::placeholder(plain / PAGE));
+        assert!(!super::in_placeholder(plain / PAGE));
         super::look_at_holes();
         assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(
@@ -4665,6 +4779,7 @@ mod many_askers_tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            super::title_placeholder_reserved(at, BLOCKS * PAGE);
             for block in 0..BLOCKS - 1 {
                 VirtualFree(
                     (at + block * PAGE) as *mut _,
@@ -5197,5 +5312,32 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod noted_placeholder_tests {
+    use super::{forget_range, in_noted, note_range};
+    use std::collections::BTreeMap;
+
+    /// Ranges noted join with those they touch, and a range forgotten is
+    /// cut out of them, splitting one it lies inside.
+    #[test]
+    fn noted_ranges_join_and_are_cut() {
+        let mut noted = BTreeMap::new();
+        note_range(&mut noted, 0x1000, 0x2000);
+        note_range(&mut noted, 0x3000, 0x4000);
+        note_range(&mut noted, 0x2000, 0x3000);
+        assert_eq!(noted.iter().collect::<Vec<_>>(), [(&0x1000, &0x4000)]);
+        forget_range(&mut noted, 0x1800, 0x2800);
+        assert_eq!(
+            noted.iter().collect::<Vec<_>>(),
+            [(&0x1000, &0x1800), (&0x2800, &0x4000)]
+        );
+        assert!(in_noted(&noted, 0x1000) && in_noted(&noted, 0x17ff));
+        assert!(!in_noted(&noted, 0x1800) && !in_noted(&noted, 0x27ff));
+        assert!(in_noted(&noted, 0x2800) && !in_noted(&noted, 0x4000));
+        forget_range(&mut noted, 0, 0x10000);
+        assert!(noted.is_empty());
     }
 }

@@ -650,21 +650,14 @@ impl HostPipeline {
             ] {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // Ours, not the title's, stay root descriptors: the
-                    // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // Ours, not the title's, stay root descriptors.
                     let page_slot = uav
                         && slot == victory_shader::emit::write_pages::SLOT
                         && victory_shader::emit::write_pages::applies_to(&shader.container);
                     if page_slot {
                         stage.page_param = Some(params.len() as u32);
                     }
-                    let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS || page_slot
-                    } else {
-                        slot == victory_shader::emit::SLOT_STRIDES
-                            || slot == victory_shader::emit::SLOT_MEMORY
-                    };
+                    let ours = page_slot || ours(uav, slot);
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
@@ -1326,12 +1319,38 @@ fn root_signature(
     }
 }
 
+/// Whether root view `slot` (with `uav`: an unordered one) is ours, not the
+/// title's, and so stays a root descriptor: the table of strides, the
+/// directory of title memory by address and its fault notes, and the host's
+/// ray-tracing structures (`crate::host_rt::top_at`).
+fn ours(uav: bool, slot: u8) -> bool {
+    if uav {
+        slot == victory_shader::emit::SLOT_FAULTS
+    } else {
+        slot == victory_shader::emit::SLOT_STRIDES
+            || slot == victory_shader::emit::SLOT_MEMORY
+            || victory_shader::emit::is_rtas_slot(slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn host_structures_stay_root_descriptors() {
+        use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_RTAS, SLOT_STRIDES};
+        for slot in SLOT_RTAS..SLOT_RTAS + 4 {
+            assert!(ours(false, slot), "t{slot}");
+            assert!(!ours(true, slot), "u{slot}");
+        }
+        assert!(!ours(false, SLOT_RTAS - 1) && !ours(false, SLOT_RTAS + 4));
+        assert!(ours(false, SLOT_MEMORY) && ours(false, SLOT_STRIDES) && ours(true, SLOT_FAULTS));
+        assert!(!ours(false, 0) && !ours(true, 0));
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

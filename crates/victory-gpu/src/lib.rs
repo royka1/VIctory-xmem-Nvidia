@@ -66,6 +66,10 @@ pub mod pipeline;
 #[cfg(windows)]
 mod guard;
 #[cfg(windows)]
+pub mod host_rt;
+#[cfg(windows)]
+pub mod rt_report;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -151,5 +155,5 @@ pub use inplace::{
 pub use watch::{
     Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
     title_memory_allocated, title_memory_freed, title_memory_remapped, title_memory_remapping,
-    title_memory_unmapping, writing as kernel_will_write,
+    title_memory_unmapping, title_placeholder_reserved, writing as kernel_will_write,
 };

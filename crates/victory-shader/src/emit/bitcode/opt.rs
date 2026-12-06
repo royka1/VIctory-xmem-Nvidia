@@ -1040,7 +1040,7 @@ impl Module {
             // compiler (amdxc64 32.0.32029.2010, RDNA4) crashes making the
             // pipeline of some compute programs when one `getDimensions`
             // serves the uses of another below it (29 of the title's
-            // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
+            // ray tracing material resolves; RDNA2 makes them either way).
             Op::Call(f, args) => {
                 if func_flags[*f as usize] & FUNC_GET_DIMENSIONS != 0 {
                     return None;

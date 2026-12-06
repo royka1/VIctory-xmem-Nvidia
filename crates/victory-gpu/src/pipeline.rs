@@ -482,6 +482,8 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        #[cfg(windows)]
+        crate::rt_report::bound(this as usize, &shader.hash, &shader.container);
     }
 }
 
@@ -618,8 +620,8 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Programs left out of every frame by the hashes of their shaders
 /// (`VICTORY_LEAVE_OUT=<hash>,...`; none by default). Until 2026-12-04 on NVIDIA the
-/// two decal-heap defragmenters (`CS_DefragHeap_ComputeRelocations` of
-/// `vfx_triangleClip` and `vfx_proj_decal_trail`): 15-21 ms of the card's time
+/// two decal-heap defragmenters (02384a60fda6f2d0 and 22338086ea4c5364):
+/// 15-21 ms of the card's time
 /// a frame there (RTX 4070, `VICTORY_RT_STAMPS`), for heaps that do without
 /// being compacted. The other NVIDIA forks leave them out too (VIctory-NVIDIA,
 /// victory-linux-nvidia: "no decal smears"); before their wave64 programs

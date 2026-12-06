@@ -244,7 +244,7 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -263,17 +263,20 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
+            // A copy that did not run is never taken for one that did: the
+            // slots waiting for it would show a texture never filled.
+            self.copy(&jobs, value).unwrap_or_else(|e| {
+                crate::host::fail(format_args!(
+                    "uploads ahead did not run ({} textures, fence {value}): {e}",
+                    jobs.len()
+                ))
+            });
             finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
+    /// The jobs' copies in this worker's list, closed.
+    fn record(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -283,12 +286,34 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
+        }
+        self.list.cast()
+    }
+
+    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        for job in jobs {
+            job.staging.refresh();
+        }
+        // Nothing was sent yet: a list that failed to close cannot be reset,
+        // so once more with a new allocator and list (after Darner's
+        // 4e04574, GPL-3), unless the device is gone.
+        let list = self.record(jobs).or_else(|error| {
+            let host = crate::host::host().ok_or_else(|| error.clone())?;
+            // SAFETY: a plain query.
+            unsafe { host.device.GetDeviceRemovedReason()? };
+            tracing::warn!(%error, "uploads ahead: once more with a new list");
+            *self = Self::new(&host.device, self.queue.clone())?;
+            self.record(jobs)
+        })?;
+        // SAFETY: the jobs hold what the list names until after the wait.
+        unsafe {
             let sent = crate::clock::Instant::now();
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            self.queue.ExecuteCommandLists(&[Some(list)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence
                 .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            reached(value, self.fence.GetCompletedValue())?;
             if super::ledger::on() {
                 super::ledger::batch(sent.elapsed().as_micros() as u64);
                 for job in jobs {
@@ -302,6 +327,21 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+/// Whether the fence of a submission numbered `expected` says it has run:
+/// a removed device returns from the wait with every bit of it set.
+fn reached(expected: u64, completed: u64) -> windows::core::Result<()> {
+    if completed == u64::MAX {
+        return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
+    }
+    if completed < expected {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("the copy fence reached {completed}, not {expected}"),
+        ));
+    }
+    Ok(())
 }
 
 impl Job {
@@ -390,6 +430,14 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_copy_that_ran_is_taken_for_one() {
+        assert!(reached(17, 16).is_err());
+        assert!(reached(17, u64::MAX).is_err());
+        assert!(reached(17, 17).is_ok());
+        assert!(reached(17, 18).is_ok());
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the

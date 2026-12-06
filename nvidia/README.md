@@ -81,7 +81,7 @@ come), so 60 compute programs kept waves of 64, which the host refuses
 (`Required WaveSize range [64, 64]`): their dispatches were left out of every
 frame, ~25 a frame. Among them the shadow masks (hair's too: dark squares on
 heads), the reflections' tiles and denoising, the ray-traced sun shadows' tiles,
-tree culling, the face network (`compute_graph_ops`), water volumes, particles
+tree culling, the face network (65 programs), water volumes, particles
 and lens flares.
 
 Now, last of all, such a program has those branches taken by the whole wave,
@@ -90,14 +90,16 @@ first lane adds one to a counter in shared memory and the wave waits until its
 partner has too, with a bound, so a pair that never met would cost that
 dispatch its result rather than hang the card (the group-barrier form of this
 did: runs 121-124). This is dfmbrollins/victory-linux-nvidia's "pair
-meetings". Of the 63 pipelines left out before, 59 are made now; one program
-(`CS_AlphTransmissionPrefilterMip`) still needs waves of 64, and three
-ray-traced sun shadow pipelines took NVIDIA's compiler over the 45 s `warm`
-allows (`VICTORY_WARM_LONGEST_S`). `VICTORY_PAIR_MEET=0` turns it off (clear
+meetings". Of the 63 pipelines left out before, 59 were made then; one
+program still needed waves of 64, and three ray-traced sun shadow pipelines
+took NVIDIA's compiler over the 45 s `warm` allowed
+(`VICTORY_WARM_LONGEST_S`, 180 on NVIDIA since). The full warm of 2026-12-06
+made all ~94,200 known pipelines with none refused by the host (one skipped
+as hung). `VICTORY_PAIR_MEET=0` turns it off (clear
 the shader cache then: it is not part of its key).
 
 Two of the programs that run now, the decal heaps' defragmenters
-(`CS_DefragHeap_ComputeRelocations`), took 15-21 ms of the card's time a
+(02384a60fda6f2d0 and 22338086ea4c5364), took 15-21 ms of the card's time a
 frame (`VICTORY_RT_STAMPS=1`, diagnostics build): the window scene of the
 prologue ran at 12.5 frames a second with them and at 16-17 without, where it
 ran before. They were left out on NVIDIA (`VICTORY_LEAVE_OUT`), as the other
@@ -108,7 +110,7 @@ give the console's result on the reference heaps and cost next to nothing
 default; `VICTORY_LEAVE_OUT=02384a60fda6f2d0,22338086ea4c5364` leaves them out. A program
 dispatched indirectly was not left out before (now it is): with the other
 fork's list (also heat haze and the water's tiled volumetrics), the water's
-`CS_TransmissionVolumetrics_Tiled_LocalLights` still ran, 2.6 ms a frame
+volumetrics for local lights (6f225b641c5b0708) still ran, 2.6 ms a frame
 indoors.
 
 Where the card's time goes, standing indoors in the open world
@@ -119,16 +121,16 @@ a pass is the work between two barriers, named by its first pipeline):
 
 | ms | count | pass (first pipeline) |
 |---:|---:|---|
-| 2.0 | 27 | `CS_BatchCullMeshlets_ParaboloidShadows` |
-| 1.5 | 12 | `CS_BatchCullMeshlets` |
-| 1.5 | 1 | `CS_GenerateShadowMasks_HairOnly` |
-| 1.3 | 1 | `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` |
-| 1.3 | 2 | `CS_Prop_BatchCull` |
-| 1.2 | 1 | `CS_FinalGather` |
-| 1.2 | 1 | tiled lighting (`VS_TiledLighting`) |
-| 0.9 | 17 | depth, skinned (`MS_VS_DepthSkin`) |
-| 0.8 | 3 | `CS_RaytraceVBuffer_RayBinning` |
-| 0.8 | 1 | `CS_GenerateMaterialMasks` |
+| 2.0 | 27 | meshlet culling, paraboloid shadows (764ca63daec9c616) |
+| 1.5 | 12 | meshlet culling (3b471c122be79b3e) |
+| 1.5 | 1 | shadow masks, hair (0a5ecfee6b79e13b) |
+| 1.3 | 1 | screen probes' temporal resolve, caustics (34fb51b8a0312e82 or 2bed88a03a2f5558) |
+| 1.3 | 2 | prop culling (17af15c4015cb4b6) |
+| 1.2 | 1 | final gather (one of 16 programs) |
+| 1.2 | 1 | tiled lighting (a vertex program, one of 6) |
+| 0.9 | 17 | depth, skinned (f0c7efd2aceb2aaa or ff953f5f3781ceda) |
+| 0.8 | 3 | ray binning of the traced visibility buffer (one of 4) |
+| 0.8 | 1 | material masks (f0c91b4d2578f5bf) |
 
 Stamps around every draw and dispatch instead (`VICTORY_RT_STAMPS=1
 VICTORY_DRAW_STAMPS=1`) make the card stop between them: 123 ms a frame in
@@ -139,6 +141,17 @@ above do not bear out.
 NVIDIA makes pipelines far more slowly than
 RADV (median 0.4 s, p90 10 s): `warm` prepares the title's ~94,000 for hours
 the first time. `VICTORY_PREPARE=0` starts without preparing.
+
+After an update whose translations differ (a change to the emitter, for one),
+every pipeline is made again once, the first time that build starts: on
+2026-12-06 the ~94,200 took 767 s (~13 min) at the start of the first play
+run, before the world, with the driver's warm cache on disk (`local/nvidia-
+shaders-warm`); with an empty one the same warm took 56 min. Later runs of
+that build start as before. A replay script that waits for the world gives up
+after 10 minutes (`tape-replay.py`, `WORLD_WAIT`): give the first run after
+an update more. In that first run (open world) the player's clothes were black
+throughout; the next two runs of the same build were right. Seen once, not
+explained.
 
 What a prepared pipeline holds is NVIDIA's own pipeline cache data, and what
 became of it (RTX 4070, driver 615):
@@ -196,8 +209,8 @@ became of it (RTX 4070, driver 615):
   embedded samplers' descriptions; `VICTORY_UM_PIPEDUMP`). Key by key over two
   runs: 838 of 838 compute pipelines without embedded samplers kept their
   key, those with one 341 of 362, with five or more none; and none of the 116
-  that took a second or more (the ray tracing material resolves,
-  `CS_RaytracingResolve` per material, 18-28 s each on NVIDIA, which is why the
+  that took a second or more (the ray tracing material resolves, 1004
+  programs, one per material, 18-28 s each on NVIDIA, which is why the
   street was slow and indoors not). The same was found on Windows with
   NVIDIA's D3D12 driver (the mandy project's `pipeline/places.rs`).
 
@@ -295,6 +308,22 @@ nothing of its texture yet shows the neutral texture meanwhile
 the first minute (pool 1,536 MB, two runs); a pool of 2,560 MB did that too
 (two runs, 17-21 frames a second, 0.5 GB more of the card), but has not been
 run for an hour yet, so 1,536 stays the default.
+
+### Local memory per pipeline (2026-12-06): not where the driver's gigabyte goes
+
+The driver's own card memory grows from ~1.2 GB to ~2.2 GB in most open-world
+runs, and the reflection programs' code tables (arrays of constants, ~9 KB a
+thread in their translation) were taken for local memory, which the driver
+keeps for a whole card of threads. Measured: a Vulkan layer outside the repo
+asked the driver for every compute pipeline's statistics
+(`VK_KHR_pipeline_executable_properties`, its "Local Memory Size", of which
+only the low 32 bits hold the size on driver 615) while `warm` made all
+~94,200 pipelines again in a copy of the cache. Of 31,594 compute pipelines
+(2,644 different programs), 480 use local memory at all, all but three at
+512 bytes a thread or less, the most 768 bytes (a program at 255 registers):
+for 46 SMs of 1,536 threads, ~52 MB. No pipeline keeps its tables there, so
+local memory does not explain the gigabyte (graphics pipelines were not
+measured).
 
 ### Small textures at 4 KiB (on by default on NVIDIA; `VICTORY_POOL_SMALL=0` turns it off)
 
@@ -561,9 +590,17 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_DRAW_WAIT_MS=500` | The same for draws (default: 50 on NVIDIA, 500 on AMD) |
 | `VICTORY_WARM_LONGEST_S=300` | `warm`: how long one pipeline may take before it counts as one the compiler hangs on (default 45; `run.sh` gives 180 on NVIDIA, whose compiler takes 41-79 s for the ray-traced sun shadow pipelines: with 45 every warm listed them as bad and they were never made) |
 | `VICTORY_LEAVE_OUT=<hash>,...` | Programs left out of every frame, by their shaders' 16-digit hashes (default: none; the two decal-heap defragmenters `02384a60fda6f2d0,22338086ea4c5364` were left out on NVIDIA until they ran as two console lanes a thread). Listing the three ray-traced reflection programs `381ef16494cc782d,8e5d070d8d4793ea,6d7fe7745ab9c6d8` kept the driver's own card memory at 1.2 GB instead of 2.2 GB in most open-world runs (one more grey-face fix while #35 is open), but not always: other heavy ray-tracing programs can still take the extra gigabyte |
+| `VICTORY_ALLOCATOR_TRIM=<s>` | Seconds after which a host command allocator, or an idle host list, is made anew (default 60). A reset allocator keeps its memory, which the driver holds on the card outside the memory budget's count (nvidia-smi minus the desktop minus heapUsage). Measured on 2026-12-06, open world 170 s, `VICTORY_EARLY_PIPELINES=used`, two runs each on one build: that gap peaked at 1507 and 1485 MB (66 s) with 60, 982 and 998 MB with 15; nvidia-smi at that time 10168/10162 against 9825/9865 MB, at the end 10045/10124 against 9882/9837. Median frame rate 15.6 against 15.3 and 15.6 (the first 60 s run is void: a build ran beside it), frames of 80 ms or more 115/120 against 124/90. A gap of ~900-1000 MB stays. Default unchanged. |
+| `VICTORY_LAZY_HOST_LISTS=1` | Lists of ours hold a host list (and its allocator) only from their first recording call to their submission, instead of from their making on (a new one at each submission). The lists the written-down title lists are translated into wait among spares that never shrink, each with a host list. Measured on 2026-12-06, open world 170 s, `used`, two runs each on one build: host lists alive ~2050 against ~2880, but the gap above only 1365/1335 against 1546/1472 MB at 66 s and 1208/1258 against 1355/1332 at the end; median frame rate 19.8/16.2 against 18.2/16.9, frames of 80 ms or more 88/125 against 95/72 (noise). With `VICTORY_ALLOCATOR_TRIM=15` as well: 925 MB at 66 s, 889 at the end, as the trim alone. Off by default. |
 | `VICTORY_PAIR_MEET=0` | Programs whose two host waves can only meet inside branches keep waves of 64, which NVIDIA refuses (default: they meet in pairs) |
+| `VICTORY_NOTED_PLACEHOLDERS=1` | The copy of title memory takes the uncommitted blocks of the placeholder reservations the runtime made for the title as placeholders, as noted when they were made, instead of asking the kernel (whose answer, `NtQueryVirtualMemory` class 7, is not there under wine): their holes are not asked about again at every copy (off by default; open-world A/B on 2026-12-06: 16.6 frames a second against 16.5 and 16.2 without, the neutral texture as often, so no gain measured) |
+| `VICTORY_EARLY_PIPELINES=used\|route\|n` | Which title pipelines are made at the title's creation of them. Unset: those any earlier run used, and every compute pipeline. `used`: those any earlier run used alone, compute ones too; `route`: those the last run used (`last-route-x.txt`); a number n: the first n of the order file (the last run's first uses first). The rest are made at their first use. Every run writes the file `last-route-x.txt` (`-s.txt` for the smaller console) beside the library, the setting on or off. Each pipeline made takes the driver's code heap on the card, which grows by doubling and is never given back: past ~1 GB of code it takes another 1024 MB (the late +1 GB of the driver's own memory). Measured on 2026-12-06 (one run each, 1440p): open world 170 s, off: 5207 pipelines, the driver's own 2234 MB at the end (+1024 at 134 s), nvidia-smi 11057 MB; `used`: 3781 pipelines, own 1207 MB, smi 10568, no dispatch went without; `route`: 2503 and 2515 pipelines, own 1209 and 1211 MB, but in the second run 6 dispatches went without their pipeline (the last run had drifted). Prologue 115 s, off: own 1745 MB (+513 at 60 s), 9302 of 9318 MB of the budget used; `used`: own 1239 MB, 8894 of 9479. Median frame rate the same (open 16.5 against 15.8, prologue 19.7 against 19.5). Repeated once each: open world off own 2231 MB (+1024 at 46 s), `used` 1208 MB; prologue off 1743 MB, `used` 1237 MB. The 5th percentile of the frame rate varies more between runs than between settings (open off 13.2 and 13.5, `used` 11.7 and 14.5; prologue off 17.3 and 4.8, `used` 12.6 and 15.1); pipelines made in the world (9-14 open, 12-13 prologue) and frames of 80 ms or more (open off 134 and 110, `used` 119 and 107; prologue 71 and 74 against 70 and 77) the same. Off by default. |
 | `VICTORY_PIPELINE_WORKERS=10` | Threads making pipelines (default: two thirds of the processors) |
 | `VICTORY_BVH_BUILDER=1` | Ray tracing on: the title's structures built and its rays traced (off by default since 2026-12-04; a light estimate stands in) |
+| `VICTORY_HOST_RT=report` | A first step towards ray-tracing structures built by the host: the title's calls into the console's structure builder counted, every 10 s in the log (calls by kind, the geometries and their formats, the builder's sizes against the host device's for the same inputs, the title memory the structures lie in, the programs that test rays against structure nodes); every call still goes to the builder (off by default; it costs some CPU) |
+| `VICTORY_HOST_RT=1` | As `report`, and the bottom levels the title builds whole or rehydrates, and its top levels (from its instances, each naming the host's bottom level; `VICTORY_HOST_RT_TOPS=0`: not), are built by the host device as well, into buffers of its own (at most 1.5 GB of structures and 512 MB of scratch); nothing reads them but the programs `VICTORY_HOST_RT_SITES=1` changes. Packed 16-bit indices and quantised positions are decoded on the CPU and uploaded (at most 256 MB of the PC's memory); left out, and counted: updates of bottom levels. Off by default. Not with `VICTORY_BVH_BUILDER=1` (then it only counts). Measured on 2026-12-06, prologue 115 s, one build, RT off by default: off (hrt0) 18.8 fps median, 69 frames of 80 ms or more, nvidia-smi at most 11793 MB; on, 4580 bottom levels and 9195 top levels built, 501 MB of structures: 19.5 fps and 76 in one run (hrt2), but in the repeat (hrt2r) from 67 s on 4-6 fps (5.5 median, 176 frames of 80 ms or more); with `VICTORY_HOST_RT_TOPS=0` the same from 72 s (15.8, 165). Every run on had the card at 11935-11953 MB of 12282 and its budget full or nearly: the slow stretch is likely the driver paging (not proven). No device removed, no kernel messages, the picture as off. |
+| `VICTORY_HOST_RT_SITES=1` | With `VICTORY_HOST_RT=1`: the structure walks listed in a table (`emit/sites.rs`; now program f607780aa8e502d0's two) are translated as host ray queries against the host's top level of the structure view they name, in place of the title's walk over its own nodes. Only the listed programs are translated anew. Measured on 2026-12-06, prologue 115 s, two runs: the walks ran (2390 dispatches of the program by frame 6125, no device removed); the picture at 25-35 s, before the replay drifts, differs from the same moments without the setting no more than two runs without it differ (mean grey difference 6.1-8.9 against 5.0-7.4); the same slow stretch as above from 67-69 s in both runs (11.9 and 5.5 fps median), as without the setting in hrt2r. Off by default. |
+| `VICTORY_HOST_RT_CAPTURE=<dir>` | With `VICTORY_HOST_RT=report` or `1`: the first 300 bottom levels the host would build (at most 256 MB), with their buffers' bytes as the title has them, written to `<dir>` for building out of the game (the ignored test `probe_builds_captured_bottom_levels`, `VICTORY_HOST_RT_PROBE=<dir>`) |
 | `VICTORY_AMBIENT_B=<share>[,<most>[,<air>]]` | With `VICTORY_AB=<s>,VICTORY_AMBIENT_B`: the light estimate's other side in an A/B in one run |
 | `VICTORY_SKIP_RT_SKINNING=1` | With ray tracing off: the skinning that only feeds the structure builder left out (off; not yet measured) |
 | `VICTORY_TEXTURE_POOL_MB=1536` | The most the texture pool holds (default 1536 on NVIDIA, no limit elsewhere; `0`: no limit) |
@@ -581,7 +618,11 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_TEXTURE_ROOM_CAP_PERCENT=92`, `VICTORY_TEXTURE_ROOM_PERCENT=86` | The two lines past which no new texture is made: the card's use against its budget (92), and its use less the free space of texture blocks plus the room kept for render targets (86) |
 | `VICTORY_TARGETS_SETTLED_MB=1024` | Once render targets hold this much and stopped growing for 20 s, the room kept for them (3 GB less what they hold) goes back to textures; it is kept again when they grow by 64 MiB over the most they held (default 1024; it was 1536, which the open world's ~1.5 GB never reached) |
 | `VICTORY_POOL_MOVE=1`, `VICTORY_POOL_MOVE_MB=128` | Textures in use are moved out of texture blocks being emptied, up to that many MB a second (off by default; fewer grey slots here, at the cost of re-uploads) |
-| `VICTORY_CARD_GUARD=report` or `1` | A guard of the card's memory, off by default (after larp's card budget). Its target is the card's budget less a sixteenth, at least 256 MB; every 10 s it logs the use against that and what is on the card by class (free space of the texture blocks, title memory pools on the card, textures the title fills, the rest). `1` also makes no texture memory past the target (no new texture block; a texture outside the blocks waits and is asked for again) and lets idle textures go sooner near it. At 2560x1440 (RTX 4070 12 GB, replays) `1` kept the card under its target in the open world, also where the driver's own use grew by 1 GB in one step, at the same frame rate; in the prison such a step of 512 MB still took the card past it (by 0.24 GB, against 0.3-0.43 GB without the guard), with the same stall. Not shown to help yet; at 3840x2160 not measured. With `report` or `1` and `VICTORY_POOL_MOVE`/`VICTORY_POOL_SHRINK`, the log also says what stays in the blocks being emptied, and why |
+| `VICTORY_CARD_GUARD=report` or `1` | A guard of the card's memory, off by default (after larp's card budget). Its target is the card's budget less a sixteenth, at least 256 MB (`VICTORY_CARD_GUARD_RESERVE=8`: an eighth; 2 to 64); every 10 s it logs the use against that and what is on the card by class (free space of the texture blocks, title memory pools on the card, textures the title fills, the rest). `1` also makes no texture memory past the target (no new texture block; a texture outside the blocks waits and is asked for again) and lets idle textures go sooner near it. At 2560x1440 (RTX 4070 12 GB, replays) `1` kept the card under its target in the open world, also where the driver's own use grew by 1 GB in one step, at the same frame rate; in the prison such a step of 512 MB still took the card past it (by 0.24 GB, against 0.3-0.43 GB without the guard), with the same stall. Not shown to help yet; at 3840x2160 not measured. With `report` or `1` and `VICTORY_POOL_MOVE`/`VICTORY_POOL_SHRINK`, the log also says what stays in the blocks being emptied, and why |
+| `VICTORY_STREAM_BUDGET_MB=<MB>` | The title's streaming budget lowered to that many MB after its pager's init, its category budgets in the same ratio (only lowers; off by default; after larp's `--stream-budget`). Prologue, 2026-12-05: the title's pool use peaks at ~4.9 GB while the scene loads and then stays at ~2.7 GB; 4096 or 3072 only cut that peak (2560x1440: 19.3 against 19.5 fps, the same card memory; 3840x2160: the same 13.7-14.1 fps), 2048 is below the steady use (hitches double, textures pop in). Not a means for smaller cards |
+| `VICTORY_TEXTURE_DETAIL=1` or `2` | Streamed textures asked for one or two levels coarser, the nearest too (off by default; after larp's texture detail option). Prologue at 3840x2160, 2026-12-05: the title's streamed pool 0.2 GB smaller, but that room stays free inside the texture blocks and the card still fills to the driver's budget; the same frame rate (13.6 against 14.1 fps) |
+| `VICTORY_TITLE_MEMORY=process` | The title is told, when it asks how much memory it uses, the process's whole commit, past its limit too (the answer before 2026-12-06). By default that figure is held to 85 % of its limit: the commit is mostly the layer's (host copies, translated shaders, the driver), and a title told it had nothing left stopped itself (after Darner's 55722bd). The open-world replay of 2026-12-06 did not ask at all in 170 s |
+| `VICTORY_STAMPS_TOP=<n>` | With `VICTORY_RT_STAMPS=1` (diagnostics build): how many of the costliest pipelines the stamps' line lists (default 20) |
 | `VICTORY_KEEP_GPU_WRITTEN=0` | Uploads from title memory overwrite what a GPU copy wrote into a texture since (default: kept; the "confetti" on faces and shirts) |
 | `VICTORY_VRAM_BUDGET_MB=9216` | A ceiling on the card's budget everything sized from it works to |
 | `VICTORY_UM_RESIDENCY_LOG=<ms>` | Every `<ms>`: how much title memory the card sees in card pools and in RAM pools, the live pools of each kind, the driver's use and budget of each heap, and the RAM-bound pages by 256 MiB of the title's space (after dfmbrollins/victory-linux-nvidia 8aa2e6c). Street route, RT on: 3.7 GB in card pools, 11.1 GB in RAM pools, card heap 8.6 of 10.1 GB; the card reads ~2.2 GB/s over PCIe with RT on or off |

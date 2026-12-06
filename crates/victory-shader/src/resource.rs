@@ -1835,7 +1835,7 @@ impl<'a> Tracer<'a> {
     /// address's high half) inside a branch that skips code when no lane
     /// is left for it, and uses it after the join, where only lanes that
     /// ran the branch are left (the title's
-    /// `CS_Alpha_Schedule`: the registers' values from before the branch,
+    /// aab1b3c7248ee5de: the registers' values from before the branch,
     /// which the join also sees, are what a wave with no such lane holds).
     /// None at loop headers and without the lanes' paths.
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
@@ -3961,7 +3961,7 @@ pub(crate) mod tests {
     }
 
     /// Two paths add an index to one table in the code and meet before one load
-    /// (hair `CS_InterpolateStrands`): the join is the computed term, counted
+    /// (hair, 80 programs such as 010a50ce68d02c16): the join is the computed term, counted
     /// from the `s_getpc_b64`.
     #[test]
     fn two_paths_into_one_code_table_load() {
@@ -3999,7 +3999,7 @@ pub(crate) mod tests {
     }
 
     /// An address into a table in the code computed per lane and taken from
-    /// the first lane (`avgLuminanceCompute` `ColorDownsample`): the per-lane
+    /// the first lane (23d507cbb6a22e86, b0095eb50222e808): the per-lane
     /// sum carries the `s_getpc_b64` base, so the first-lane read is looked
     /// through and the lane's index is the computed term. (A first-lane read
     /// of an index alone stays the computed term itself; see

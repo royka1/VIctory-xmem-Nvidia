@@ -413,7 +413,7 @@ const CS_CASES: &[(&str, &str)] = &[
         }"#,
     ),
     // Each side of a per-group branch leaves a compare in VCC; the select
-    // after the join reads the joined mask (as `postfx_splines` does).
+    // after the join reads the joined mask (as the colour curves' bake programs do).
     (
         "select on joined compares",
         r#"CS {

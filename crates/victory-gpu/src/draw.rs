@@ -346,8 +346,7 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
     }
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
+/// The pixel shaders of the title's decoration bake, by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
 pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] = [
@@ -1637,6 +1636,13 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // Not read: it names the structure view whose host top level is
+        // bound at `t<SLOT_RTAS + k>` (the root views below).
+        if kind.wrapping_sub(victory_shader::emit::USER_RTAS)
+            < u32::from(victory_shader::emit::RTAS_VIEWS)
+        {
+            return 0;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2227,6 +2233,40 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && victory_shader::emit::is_rtas_slot(slot) {
+                        // Ours: the host's top level of the structure view
+                        // the shader's queries trace, the view the user-data
+                        // dword of kind USER_RTAS + k names; without one an
+                        // empty top level, and without that the dispatch is
+                        // left out.
+                        let kind = victory_shader::emit::USER_RTAS
+                            + u32::from(slot - victory_shader::emit::SLOT_RTAS);
+                        let title = t
+                            .host
+                            .user_data
+                            .iter()
+                            .find(|u| u.root == RootType::Other(kind))
+                            .map(|u| self.view_address(compute, u.slot, u.dword))
+                            .filter(|&a| a != 0);
+                        let Some(gpu) = title
+                            .and_then(crate::host_rt::top_at)
+                            .or_else(crate::host_rt::empty_top)
+                        else {
+                            once!("a shader traces a structure the host has none for");
+                            return false;
+                        };
+                        // SAFETY: an open list; host top levels go through
+                        // `host::retire`, so they outlive the submissions
+                        // that may name them.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
                         continue;
@@ -3132,7 +3172,7 @@ impl State {
 
     /// The title slots a draw of the title's bake can pick textures from.
     ///
-    /// The bake programs (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`,
+    /// The bake programs (the decoration bake's and blend's pixel programs,
     /// from their native code) name no texture in a table: the skin's own
     /// texture is the heap slot at byte 0x20 of the constants at table 1,
     /// and each decoration's textures are slots named in its record of the
@@ -4430,6 +4470,8 @@ impl State {
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         #[cfg(feature = "diagnostics")]
         crate::host::rtstamps::sized(&p.name, u64::from(x) * u64::from(y) * u64::from(z), false);
+        #[cfg(windows)]
+        crate::rt_report::dispatched(self.pipeline as usize, Some([x, y, z]));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(
@@ -4923,7 +4965,7 @@ impl State {
     /// not decoded here).
     ///
     /// Where the slots are, for the title's character shaders
-    /// (`PS_DeferredPedTexturedNC`, from their native code): in the small
+    /// (104 pixel programs, from their native code): in the small
     /// buffers and constants of the draw's own table (every word of those
     /// that names a texture view gets a line); in the material record, at
     /// the byte offset the draw's constants (table 1, dword 56) hold at
@@ -5628,6 +5670,8 @@ impl State {
         if crate::pipeline::is_left_out(self.pipeline as This) {
             return true;
         }
+        #[cfg(windows)]
+        crate::rt_report::dispatched(self.pipeline as usize, None);
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;

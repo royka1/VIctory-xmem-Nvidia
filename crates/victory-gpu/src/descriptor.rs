@@ -1851,19 +1851,21 @@ mod tests {
     }
 
     /// A released resource's views go stale; the same view of a new
-    /// resource at the same address is a new record.
+    /// resource at the same address is a new record. (A resource of ours:
+    /// a record asks what the view's resource is.)
     #[test]
     fn views_die_with_their_resource() {
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
-        let resource = 0x7777_0000usize as This;
+        let resource = crate::resource::test_buffer(64);
+        let at = resource as usize;
         create_srv(null, resource, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
-        forget(0x7777_0000);
+        assert_eq!(view(a), Some(View::Shader(at, None)));
+        forget(at);
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
-        assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
+        assert_eq!(view(b), Some(View::Shader(at, None)));
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");

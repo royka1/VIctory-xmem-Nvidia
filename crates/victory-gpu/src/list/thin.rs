@@ -319,8 +319,9 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let mut back = super::boxed(kind, std::ptr::null(), false);
-    back.borrow_recording = false;
+    // (with VICTORY_LAZY_HOST_LISTS=1 it borrows its host lists: a list of
+    // ours among BACKS then holds none)
+    let back = super::boxed(kind, std::ptr::null(), false);
     let list: This = Box::into_raw(back).cast_const().cast();
     super::close(list);
     list

@@ -20,10 +20,12 @@ Linux's memory tools work with it. With NVIDIA's open kernel modules the
 driver's memory (RAM, and the card's own through resizable BAR) is exported as
 a Linux dma-buf; a Vulkan layer (`nvidia/um-layer/`) maps it at the title's
 addresses with `mremap` and binds the same pages into the card's view through
-sparse buffers. Title memory is then not copied at all; what is still copied
-each frame (the rest, beside it) takes the processor 1-2 ms (`copy_ms` in the
-play log). xmem has no path without this: it does not start without the
-layer. Windows has no
+sparse buffers. Title memory is then not copied at all, and the layer copies
+nothing. What remains is keeping a few copies the host makes of title data
+(where the host needs another layout) in step: about 0.1 MB a frame, which
+takes the processor 1-3 ms a frame, most of it finding what changed
+(`copy_ms` and `copy_mb` in the play log; open world, 2026-12-06). xmem has
+no path without this: it does not start without the layer. Windows has no
 public way to put driver memory at an address of the title's choosing, which
 is why this is Linux only. Details and measurements:
 [nvidia/README.md](nvidia/README.md).
@@ -40,9 +42,11 @@ and a light estimate stands in for them (`VICTORY_BVH_BUILDER=1` turns them
 on). The decal heaps' defragmentation runs, and small textures take 4 KiB
 multiples instead of 64 KiB (about 1 GB more room for textures, a half to
 three quarters fewer surfaces shown grey while their textures wait:
-`VICTORY_POOL_SMALL=0` turns it off). Not in that: one compute program that
-still needs waves of 64 lanes; and four ray-traced sun shadow pipelines that
-NVIDIA's compiler takes over 45 s for.
+`VICTORY_POOL_SMALL=0` turns it off). All of the title's ~94,200 known
+pipelines are made (warm of 2026-12-06: none refused by the host, one skipped
+as hung), the ray-traced sun shadow pipelines too, since `run.sh` gives
+NVIDIA's compiler 180 s a pipeline. With ray tracing off the structure
+builder's dispatches are left out on purpose (below).
 
 ### Frame rate (2026-12-04)
 
@@ -272,6 +276,13 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 [trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA),
 [PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
 cxy0072019-sketch and gassy.
+
+## Contributing
+
+Problem reports need `./run.sh doctor` and the play log; how to report and
+send changes: [CONTRIBUTING.md](CONTRIBUTING.md). Rules for agents (and
+people) changing the code: [AGENTS.md](AGENTS.md). Work in progress: the
+[open issues](https://github.com/CrumbleCode/VIctory-xmem-Nvidia/issues).
 
 ## License
 

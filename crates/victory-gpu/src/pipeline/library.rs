@@ -779,8 +779,10 @@ fn write_cache(dir: &std::path::Path) {
         .map(|(key, (most, last))| format!("{key} {most} {last}"))
         .collect();
     let order = order_snapshot();
+    let route = route_snapshot();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(order_file()), order.join("\n").as_bytes()))
+        .and_then(|()| write_atomically(&dir.join(route_file()), route.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
@@ -942,9 +944,111 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
-/// Whether the title pipeline with `key` was requested in this or an earlier run.
+/// Whether the title pipeline with `key` is started at its creation: one
+/// requested in this or an earlier run, or with `VICTORY_EARLY_PIPELINES`
+/// one of the chosen few ([`early_choice`]).
 pub(crate) fn wanted_early(key: &str) -> bool {
-    used().as_ref().is_some_and(|s| s.contains(key))
+    match chosen_early() {
+        Some(set) => set.contains(key),
+        None => used().as_ref().is_some_and(|s| s.contains(key)),
+    }
+}
+
+/// Which title pipelines start at their creation (`VICTORY_EARLY_PIPELINES`).
+///
+/// Every pipeline made takes the driver's code heap, which grows by
+/// doubling and is never given back; the list of earlier runs gathers
+/// what every place ever drew with, about twice what one place draws with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlyChoice {
+    /// Unset: what any earlier run requested, and every compute pipeline.
+    All,
+    /// `used`: what any earlier run requested alone, compute ones too.
+    Used,
+    /// `route`: what the last run requested ([`ROUTE_FILE`]) alone.
+    Route,
+    /// A number n: the first n of the order file (the last run's first uses
+    /// first, then the runs before it).
+    First(usize),
+}
+
+impl EarlyChoice {
+    fn parse(v: Option<&str>) -> EarlyChoice {
+        match v.map(str::trim) {
+            Some("route") => EarlyChoice::Route,
+            Some("used") => EarlyChoice::Used,
+            Some(n) => n.parse().map_or(EarlyChoice::All, EarlyChoice::First),
+            None => EarlyChoice::All,
+        }
+    }
+}
+
+pub(crate) fn early_choice() -> EarlyChoice {
+    static CHOICE: OnceLock<EarlyChoice> = OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        let choice = EarlyChoice::parse(std::env::var("VICTORY_EARLY_PIPELINES").ok().as_deref());
+        if choice != EarlyChoice::All {
+            tracing::info!(?choice, "title pipelines started at their creation: the chosen alone, compute ones too (VICTORY_EARLY_PIPELINES)");
+        }
+        choice
+    })
+}
+
+/// Whether every compute pipeline starts at its creation, listed or not.
+pub(crate) fn compute_always_early() -> bool {
+    early_choice() == EarlyChoice::All
+}
+
+/// The keys `choice` starts early, from the order file's and the last
+/// route's lines; `None` for [`EarlyChoice::All`].
+fn choose_early(choice: EarlyChoice, order: &str, route: &str) -> Option<HashSet<String>> {
+    let keys = |list: &str| -> Vec<String> {
+        list.lines()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    match choice {
+        EarlyChoice::All | EarlyChoice::Used => None,
+        EarlyChoice::Route => Some(keys(route).into_iter().take(EARLY_MAX).collect()),
+        EarlyChoice::First(n) => Some(keys(order).into_iter().take(n.min(EARLY_MAX)).collect()),
+    }
+}
+
+fn chosen_early() -> Option<&'static HashSet<String>> {
+    static CHOSEN: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    CHOSEN
+        .get_or_init(|| {
+            let choice = early_choice();
+            if matches!(choice, EarlyChoice::All | EarlyChoice::Used) {
+                return None;
+            }
+            let read = |name: &str| {
+                DIR.get()
+                    .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
+                    .unwrap_or_default()
+            };
+            let set = choose_early(choice, &read(order_file()), &read(route_file()));
+            if let Some(set) = &set {
+                tracing::info!(
+                    ?choice,
+                    pipelines = set.len(),
+                    "title pipelines to start early, chosen"
+                );
+            }
+            set
+        })
+        .as_ref()
+}
+
+/// This run's requested pipelines in the order of their first use, written
+/// with the library for `VICTORY_EARLY_PIPELINES=route` in the next run.
+fn route_file() -> &'static str {
+    match crate::console::current() {
+        crate::console::Console::SeriesS => "last-route-s.txt",
+        crate::console::Console::SeriesX => "last-route-x.txt",
+    }
 }
 
 fn order_file() -> &'static str {
@@ -1003,6 +1107,17 @@ fn order_snapshot() -> Vec<String> {
     result
 }
 
+/// This run's requested pipelines, in the order of their first use.
+fn route_snapshot() -> Vec<String> {
+    // The last run's file is read before this run's replaces it.
+    let _ = chosen_early();
+    let route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    route
+        .as_ref()
+        .map(|r| r.sequence.clone())
+        .unwrap_or_default()
+}
+
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     {
@@ -1026,6 +1141,36 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_EARLY_PIPELINES`: unset or not understood keeps all; `route`
+    /// takes the last route's keys; n the first n of the order file.
+    #[test]
+    fn the_early_choice_takes_the_route_or_the_first_of_the_order() {
+        assert_eq!(EarlyChoice::parse(None), EarlyChoice::All);
+        assert_eq!(EarlyChoice::parse(Some("route")), EarlyChoice::Route);
+        assert_eq!(EarlyChoice::parse(Some("used")), EarlyChoice::Used);
+        assert_eq!(EarlyChoice::parse(Some(" 2500 ")), EarlyChoice::First(2500));
+        assert_eq!(EarlyChoice::parse(Some("some")), EarlyChoice::All);
+        let order = "a\nb\n\nc\nd\n";
+        let route = "c\na\n";
+        assert_eq!(choose_early(EarlyChoice::All, order, route), None);
+        assert_eq!(choose_early(EarlyChoice::Used, order, route), None);
+        let set = |keys: &[&str]| Some(keys.iter().map(|k| k.to_string()).collect::<HashSet<_>>());
+        assert_eq!(
+            choose_early(EarlyChoice::Route, order, route),
+            set(&["a", "c"])
+        );
+        assert_eq!(
+            choose_early(EarlyChoice::First(3), order, route),
+            set(&["a", "b", "c"])
+        );
+        assert_eq!(choose_early(EarlyChoice::First(0), order, route), set(&[]));
+        assert_eq!(
+            choose_early(EarlyChoice::First(9), order, ""),
+            set(&["a", "b", "c", "d"])
+        );
+        assert_eq!(choose_early(EarlyChoice::Route, order, ""), set(&[]));
+    }
 
     /// Lines of earlier runs hold the longest alone; it is the latest then.
     #[test]

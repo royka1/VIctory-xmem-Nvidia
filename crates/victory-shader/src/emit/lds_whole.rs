@@ -1,7 +1,7 @@
 //! Programs given (nearly) the group's whole shared memory (32 KiB), not only the
 //! size their header gives (`VICTORY_LDS_WHOLE`).
 //!
-//! The face network's operations (`compute_graph_ops`: matrix products, dot
+//! The face network's operations (65 programs: matrix products, dot
 //! products, reductions, histograms) and the two programs that rebuild a
 //! face's normals from its blend shapes use shared memory past their
 //! header's size (512 bytes to 16 KiB). Translated with the header's size,

@@ -1397,6 +1397,18 @@ pub(crate) struct Home {
     pub(crate) span: (usize, usize),
 }
 
+/// The view of title memory `at` lies in: its first address, its bytes,
+/// and whether its pool is on the card.
+pub(crate) fn view_at(at: usize) -> Option<(usize, usize, bool)> {
+    let state = get()?.state();
+    let (&base, &(len, pool)) = state.views.range(..=at).next_back()?;
+    if at >= base + len {
+        return None;
+    }
+    let vram = state.pools.get(pool as usize)?.as_ref()?.vram;
+    Some((base, len, vram))
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn home(at: usize) -> Option<Home> {
     let state = get()?.state();

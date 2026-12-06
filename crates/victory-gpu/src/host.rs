@@ -1340,15 +1340,54 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 type Aged = (ID3D12CommandAllocator, u64);
 
 /// Seconds after which an allocator or an idle list that only grew is made
-/// anew.
-pub(crate) const ALLOCATOR_TRIM: u64 = 60;
+/// anew, by default.
+const ALLOCATOR_TRIM: u64 = 60;
+
+/// Seconds after which an allocator or an idle list that only grew is made
+/// anew (`VICTORY_ALLOCATOR_TRIM`, [`ALLOCATOR_TRIM`] unset). A reset keeps
+/// an allocator's memory, which the card's driver holds out of the memory
+/// budget's count; sooner, less of it stays.
+pub(crate) fn allocator_trim() -> u64 {
+    static SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        let seconds = trim_seconds(std::env::var("VICTORY_ALLOCATOR_TRIM").ok().as_deref());
+        if seconds != ALLOCATOR_TRIM {
+            tracing::info!(
+                seconds,
+                "command allocators and idle host lists made anew after (VICTORY_ALLOCATOR_TRIM)"
+            );
+        }
+        seconds
+    })
+}
+
+/// The setting's seconds: a whole number above 0, else the default.
+fn trim_seconds(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(ALLOCATOR_TRIM)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    #[test]
+    fn the_trim_setting_takes_whole_seconds_above_0() {
+        use super::{ALLOCATOR_TRIM, trim_seconds};
+        assert_eq!(trim_seconds(None), ALLOCATOR_TRIM);
+        assert_eq!(trim_seconds(Some("15")), 15);
+        assert_eq!(trim_seconds(Some(" 5 ")), 5);
+        for bad in ["0", "-3", "1.5", "", "x"] {
+            assert_eq!(trim_seconds(Some(bad)), ALLOCATOR_TRIM, "{bad:?}");
+        }
+    }
+}
 
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
     let now = now_ms();
-    if now.saturating_sub(slot.1) < ALLOCATOR_TRIM * 1000 {
+    if now.saturating_sub(slot.1) < allocator_trim() * 1000 {
         return false;
     }
     let Some(host) = host() else {

@@ -5516,7 +5516,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
+/// field, 5bb23d336331db1d, 2026-11-24).
 fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_UINT,
@@ -5998,7 +5998,7 @@ mod tests {
             true,
             4096
         ));
-        // past the buffer, not on 16 bytes, no elements
+        // past the buffer, off a dword boundary, no elements
         assert!(!buffer_view_ok(
             DXGI_FORMAT_R32_TYPELESS,
             first,
@@ -6007,7 +6007,8 @@ mod tests {
             true,
             2000
         ));
-        assert!(raw_window(4, 0, 100, 20).is_none());
+        assert_eq!(raw_window(4, 0, 100, 20), Some((1, 500)));
+        assert!(raw_window(2, 0, 100, 20).is_none());
         assert!(!buffer_view_ok(
             DXGI_FORMAT_R32_TYPELESS,
             0,
@@ -6021,7 +6022,7 @@ mod tests {
     }
 
     /// The raw twin of a view shows the same bytes: typed and structured ones
-    /// that begin on 16 bytes, whole dwords, none past the buffer.
+    /// beginning on or between dwords, with no dword past the buffer.
     #[test]
     fn raw_twins_show_the_views_bytes() {
         let (u16s, u32s, none) = (DXGI_FORMAT(57), DXGI_FORMAT(42), DXGI_FORMAT_UNKNOWN);
@@ -6034,9 +6035,11 @@ mod tests {
             twin_window(DXGI_FORMAT_R32_TYPELESS, 8, 5, 0, true, 4096),
             Some((8, 5, 0))
         );
-        // where no raw view begins: from the 16 bytes below
-        assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((4, 20, 8)));
-        assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((0, 11, 4)));
+        // A dword-aligned start needs no adjustment. The second u16
+        // starts two bytes into the first dword.
+        assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((6, 18, 0)));
+        assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((1, 10, 0)));
+        assert_eq!(twin_window(u16s, 1, 3, 0, false, 4096), Some((0, 2, 2)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
     }
 
@@ -6068,10 +6071,31 @@ mod tests {
             crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
         };
         heap.raw_at(index, &buffer, 64, 1024);
-        let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
-        assert_eq!(slot, beside, "copied as it was made");
+        let slot = bytes(heap.cpu(index)).expect("readable shader-visible descriptor");
+        // vkd3d-proton can tag non-shader-visible handles with metadata.
+        // Compare the staged copy with the same SRV created directly at
+        // the destination, without treating the staging handle as bytes.
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 64 / 4,
+                    NumElements: 1024 / 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: the buffer covers the view and no list uses this slot.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&buffer, Some(&desc), heap.cpu(index))
+        };
+        assert_eq!(bytes(heap.cpu(index)), Some(slot), "copied as it was made");
         heap.null_raw_at(index);
-        assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        assert_ne!(bytes(heap.cpu(index)).unwrap(), slot, "another view since");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
@@ -6124,26 +6148,29 @@ mod tests {
         }
     }
 
-    /// Views that begin where no host view can: raw ones off 16 bytes,
-    /// structured ones off their elements (and off 16 bytes, where they are
+    /// Views that begin where no host view can: raw ones off dwords,
+    /// structured ones off their elements (and off dwords, where they are
     /// made raw), typed ones off theirs.
     #[test]
     fn views_off_their_elements_are_told() {
         // the colour table bakes' parameter block: raw, 8 bytes into its window
-        assert!(off_elements(8, 0, true, 4, true));
+        assert!(!off_elements(8, 0, true, 4, true));
+        assert!(off_elements(6, 0, true, 4, true));
         assert!(!off_elements(0, 0, true, 4, true));
         assert!(!off_elements(48, 0, true, 4, true));
-        // 456-byte elements: at one of them, on 16 bytes, at neither
+        // 456-byte elements: at one of them, on a dword, at neither
         assert!(!off_elements(456, 456, false, 0, true));
         assert!(!off_elements(32, 456, false, 0, true));
-        assert!(off_elements(100, 456, false, 0, true));
+        assert!(!off_elements(100, 456, false, 0, true));
+        assert!(off_elements(102, 456, false, 0, true));
         // A typed view of 12-byte elements on 16 bytes and not on an element.
         assert!(off_elements(23_702_896, 0, false, 12, true));
         assert!(!off_elements(48, 0, false, 12, true));
         assert!(!off_elements(12, 0, false, 4, true));
         assert!(off_elements(12, 0, false, 8, true));
         // With no raw twin, a structured view is read as raw at its own slot.
-        assert!(off_elements(56, 56, false, 0, false));
+        assert!(!off_elements(56, 56, false, 0, false));
+        assert!(off_elements(58, 56, false, 0, false));
         assert!(!off_elements(56, 56, false, 0, true));
         assert!(!off_elements(112, 56, false, 0, false));
     }
@@ -6218,7 +6245,7 @@ mod tests {
         }
         let due = q.due(1, 100);
         assert_eq!(due.len(), 4);
-        // The card is full: slots 20 and 21 are held back until frame 101.
+        // The card is full: slots 20 and 21 wait for a wake or room.
         for &(index, write) in due.iter().filter(|d| d.0 < 22) {
             q.hold(index, write);
         }
@@ -6226,8 +6253,8 @@ mod tests {
         assert!(!now.contains(&20) && !now.contains(&21));
         assert!(now.contains(&22) && now.contains(&23));
         assert_eq!(q.census(2)[2], 0, "held slots do not wait for their memory");
-        // Due again at their frame, in the order they had.
-        assert_eq!(q.due(101, 100), due);
+        // Time alone does not release held slots.
+        assert_eq!(q.due(101, 100), q.due(2, 100));
         // Slot 21 is written again while held: due as written.
         q.written(21, 3, 0, false);
         assert!(q.due(3, 100).iter().any(|d| d.0 == 21));
@@ -6236,6 +6263,27 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    #[test]
+    fn held_texture_slots_wake_once_per_frame_and_on_material_demand() {
+        let mut q = TextureQueue::default();
+        for i in 0..240 {
+            q.written(i, 1, 0, false);
+            q.hold(i, q.writes);
+        }
+        q.wake(2, false, &[]);
+        assert_eq!(q.held.len(), 240 - 32);
+        q.wake(2, true, &[(239, 239)]);
+        assert_eq!(q.held.len(), 240 - 32, "stale request and same frame");
+        q.wake(2, false, &[(239, 240)]);
+        assert!(!q.held.contains_key(&239));
+        q.wake(3, true, &[]);
+        assert_eq!(q.held.len(), 240 - 33 - 192);
+        q.wake(4, false, &[]);
+        assert!(q.held.is_empty());
+        assert!(q.sleepers.is_empty());
+        assert_eq!(q.due(4, 240).len(), 240);
     }
 
     /// Textures of which only the smallest levels are held, packed into

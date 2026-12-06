@@ -212,6 +212,9 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // The ray-tracing structure builder's calls counted when
+    // VICTORY_HOST_RT=report asks for it (bound as before otherwise).
+    let with_dlls = victory_hle::modules::bvh_builder::CountStructures { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -627,6 +630,8 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too
                 // (VICTORY_SKIP_BINK; bound as before otherwise).
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                let resolver =
+                    victory_hle::modules::bvh_builder::CountStructures { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

@@ -2827,7 +2827,13 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (count_ptr as *mut u32).write_volatile(2);
         }
 
-        let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        // A list with enhanced barriers names its barriers' access and keeps
+        // no state: there the scratch buffer is always counted as common.
+        let args = if list.list.precise().is_some() {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        };
         // First two calls fit inside the initial 64 KiB scratch buffer and
         // must reuse the exact same `ID3D12Resource`, which stays readable
         // as arguments between them.
@@ -3254,10 +3260,13 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(
-                    list.indirect_state(&scratch),
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                );
+                // (Kept only by a list without enhanced barriers.)
+                if list.list.precise().is_none() {
+                    assert_eq!(
+                        list.indirect_state(&scratch),
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                    );
+                }
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {

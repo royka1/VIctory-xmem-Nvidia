@@ -3463,8 +3463,22 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
+    if !plausible_object(this as usize) {
+        // A copy that named 0xc000000258a98ace (a tagged value, not an
+        // object) ended another layer of the same title after 93 minutes
+        // (Darner's 8d4ca16, GPL-3).
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(resource = ?this, "a copy names no resource: left out"));
+        return None;
+    }
     let r = resource(this);
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+}
+
+/// Whether `at` can be an object of ours at all: a user-mode address (below
+/// the 47-bit line) on an 8-byte boundary. Free to check, unlike reading it.
+fn plausible_object(at: usize) -> bool {
+    at >> 47 == 0 && at.is_multiple_of(align_of::<usize>())
 }
 
 impl Resource {
@@ -4257,6 +4271,13 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tagged_values_are_no_objects() {
+        assert!(!super::plausible_object(0xc000_0002_58a9_8ace));
+        assert!(!super::plausible_object(0x0000_0258_aae7_2b04));
+        assert!(super::plausible_object(0x0000_0258_aae7_2b00));
+    }
 
     /// The room kept for render targets is let go once they settle above
     /// the floor, and kept again only for 64 MiB of growth over the most

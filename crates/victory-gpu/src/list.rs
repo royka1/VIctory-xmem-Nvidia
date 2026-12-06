@@ -169,14 +169,63 @@ pub(crate) fn with_state(
     crate::copystat::recorded(started);
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU. A list
+/// that borrows its host lists ([`lazy_host_lists`]) takes one here, at the
+/// first recording call after its submission or its making.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
+    let list = this.cast_mut().cast::<List>();
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records, so nothing
+    // else reads its host list while one is put there.
+    unsafe {
+        if (*list).borrow_recording && (*list).host.is_none() {
+            (*list).host = fresh_list();
+            if (*list).host.is_none() {
+                crate::host::fail(format_args!("no command list for the next recording"));
+            }
+        }
+        (*list).host.as_ref()
+    }
+}
+
+/// The host list a title list holds now, without taking one.
+#[cfg(windows)]
+pub(crate) fn held_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// Whether lists hold a host list only from their first recording call to
+/// their submission (`VICTORY_LAZY_HOST_LISTS=1`; else from their making
+/// on, and a new one from each submission). Each host list has its own
+/// command allocator, whose memory the card's driver keeps out of the
+/// memory budget's count: ~2900 were alive in the open world, most of them
+/// held by lists of ours waiting among the written-down lists' spares
+/// (`thin::BACKS`, which never shrinks).
+#[cfg(windows)]
+pub(crate) fn lazy_host_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = lazy_setting(std::env::var("VICTORY_LAZY_HOST_LISTS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "title lists take host lists at their first recording call (VICTORY_LAZY_HOST_LISTS)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn lazy_setting(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -307,7 +356,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
-            let secs = crate::host::ALLOCATOR_TRIM;
+            let secs = crate::host::allocator_trim();
             let n = idle
                 .0
                 .iter()
@@ -346,10 +395,10 @@ fn cut(this: This, wait: ValueWait) {
     }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
+    let Some(current) = host_list(this) else {
         return;
     };
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -630,7 +679,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         #[cfg(windows)]
         host: crate::host::host()
-            .filter(|_| !thin)
+            .filter(|_| !thin && !lazy_host_lists())
             .and_then(|h| match h.new_list() {
                 Ok(list) => Some(list),
                 Err(e) => {
@@ -639,7 +688,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
                 }
             }),
         #[cfg(windows)]
-        borrow_recording: false,
+        borrow_recording: !thin && lazy_host_lists() && crate::host::host().is_some(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -683,7 +732,7 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
+    if let Some(host) = held_host_list(this) {
         #[cfg(feature = "diagnostics")]
         crate::host::rtstamps::pass_cut(&host.list);
         host.close();
@@ -715,10 +764,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
         if list.borrow_recording && list.host.is_none() {
-            list.host = fresh_list();
-            if list.host.is_none() {
-                crate::host::fail(format_args!("no command list for the next recording"));
-            }
+            // (its host list comes at its first recording call: `host_list`)
             list.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2519,6 +2565,16 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_borrow_host_lists_only_at_1() {
+        assert!(lazy_setting(Some("1")));
+        assert!(lazy_setting(Some(" 1 ")));
+        for off in [None, Some("0"), Some(""), Some("yes"), Some("2")] {
+            assert!(!lazy_setting(off), "{off:?}");
+        }
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

@@ -527,9 +527,10 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// and every compute pipeline, unless `VICTORY_EARLY_PIPELINES` chooses.
 pub(crate) fn early(p: &Arc<Pending>, compute: bool) {
-    let prepare = compute;
+    let prepare = compute && super::library::compute_always_early();
     if !p.shaders.is_empty() && (super::library::wanted_early(&p.key) || prepare) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);

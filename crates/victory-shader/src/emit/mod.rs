@@ -97,6 +97,11 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+pub mod sites;
+#[cfg(all(test, windows))]
+mod sites_tests;
+#[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
@@ -141,12 +146,13 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
     RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
+    ROOT_CBV_SPACE, RTAS_VIEWS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_RTAS, SLOT_STRIDES,
+    SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
-    USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    USER_ROOT_ADDRESS, USER_RTAS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
-    record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
+    VIEW_STRIDE_BITS, is_rtas_slot, raw_views, record_place_offsets, record_places, record_twins,
+    records, record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
     set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };
 
@@ -438,7 +444,7 @@ pub struct UserData {
 /// translated once more with mask operations on numbers read as the
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
-/// already translated came out changed (`CS_RaytracingResolve`, ...).
+/// already translated came out changed (ray tracing material resolves, ...).
 /// A container for one stage of a 0x1c8 pipeline (P.4, `docs/royale/p4-1c8-format.md`): the
 /// signatures, then the stage's FSPX program of version 2 ([`crate::native::graphics_stages`]) as
 /// the `ACCC` part that [`translate`] reads, as 0x218's programs are carried.
@@ -589,13 +595,32 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         return Ok(shader);
     }
     let p = crate::spill::build(&native)?;
+    // Host ray queries in place of listed walks ([`sites`]); as before if
+    // that form does not translate.
+    if let Some(q) = sites::substituted(c.bytes, &native, &p) {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(
+                &switches::hash_of(c.bytes),
+                &format!("translated with its walks: {e}"),
+            ),
+        }
+    }
+    translate_built(&c, &native, &p)
+}
+
+fn translate_built(
+    c: &Container,
+    native: &NativeProgram,
+    p: &crate::ir::Program,
+) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// The compute programs run as two console lanes a thread ([`two_lanes_a_thread`]), by the
@@ -787,7 +812,7 @@ pub(crate) fn emit(
         // Off unless asked for, for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+        // (2561af9577c47289 and c06aa62112ffba4c). The 32-lane programs' form below, which
         // has no barrier, stays on.
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate

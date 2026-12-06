@@ -189,6 +189,9 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && reserved {
+        victory_gpu::title_placeholder_reserved(at as usize, size);
+    }
     if !at.is_null() && spanned {
         victory_gpu::um::span(at as usize, size);
         if reserved {
@@ -1303,9 +1306,10 @@ pub(crate) extern "system" fn XMemGetWorkingSetStatistics(
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used: title_used(counters.PagefileUsage, title_limit, process_memory()),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -1331,6 +1335,27 @@ pub(crate) extern "system" fn XMemGetWorkingSetStatistics(
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// `VICTORY_TITLE_MEMORY=process`: the title is told the process's whole
+/// commit as it is, past its limit too (the answer before 2026-12-06).
+fn process_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_MEMORY").is_some_and(|v| v == "process"))
+}
+
+/// What the title is told it uses: the process's commit, held to 85 % of its
+/// limit. That commit is mostly the layer's (host copies, translated shaders,
+/// the driver) and passes the title's limit of 13.5 GB within minutes; a
+/// title told it has nothing left stopped itself with its own breakpoint in
+/// another layer of the same title (after Darner's 55722bd, GPL-3). A
+/// console never reports itself past its limit.
+fn title_used(process_commit: usize, limit: usize, process: bool) -> usize {
+    if process {
+        process_commit
+    } else {
+        process_commit.min(limit / 100 * 85)
+    }
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -1557,6 +1582,22 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn the_title_is_never_told_it_is_past_its_limit() {
+        let (limit, process) = (13824usize << 20, 29750usize << 20);
+        assert_eq!(title_used(process, limit, false), limit / 100 * 85);
+        assert_eq!(
+            title_used(1 << 20, limit, false),
+            1 << 20,
+            "under it: as it is"
+        );
+        assert_eq!(
+            title_used(process, limit, true),
+            process,
+            "VICTORY_TITLE_MEMORY=process"
+        );
     }
 
     #[test]

@@ -28,6 +28,10 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// The host ray queries of listed walks (`sites`).
+#[path = "query.rs"]
+mod query;
+
 type Why = &'static str;
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -2713,7 +2717,7 @@ impl<'a> Lower<'a> {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // the other half of its dst, a G-buffer pixel program): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
@@ -8358,6 +8362,11 @@ impl<'a> Lower<'a> {
         if ordered {
             self.memory_fence();
         }
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self
+                .site_query(inst, b, i, s)
+                .map_err(|why| unsupported(offset, why));
+        }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
@@ -10478,8 +10487,8 @@ impl<'a> Lower<'a> {
         // raw bytes, as a table's SRV is below. Read as a constant buffer
         // (the host's validation: "Descriptor Type in Heap: SRV, Register
         // Type: CBV", heap index 17) the loads gave nothing:
-        // the title's meshlet culling (BatchCullMeshlets,
-        // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
+        // the title's meshlet culling (3b471c122be79b3e, 9f017d9011377efa,
+        // 4fb416369fc50b6e and their forms) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
         // The host's table of strides by heap slot tells a buffer view
@@ -19094,7 +19103,7 @@ impl<'a> Lower<'a> {
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
+        // (a textured pixel program, 2026-11-24, run 12).
         // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
@@ -19697,7 +19706,7 @@ mod tests {
             usage: 0,
             half: true,
         };
-        // MS_VS_PedTransformPreSkinD_Packed 005fe88ec1bdc0c7 and its pixel
+        // The mesh program 005fe88ec1bdc0c7 and its pixel
         // shader 93667197d3d05e1c: TEXCOORD6 is one value at register 4
         // column 3; parameter 3 (rows 6 and 7) carries it in dword 3.
         let sig = vec![

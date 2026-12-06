@@ -4,7 +4,8 @@
 //! fills while that would go past the target. After larp's card budget
 //! (`cardmem.rs`, GPL-3, the same executable).
 //!
-//! **The target** is the budget less a sixteenth of it, at least 256 MB:
+//! **The target** is the budget less a sixteenth of it, at least 256 MB
+//! (`VICTORY_CARD_GUARD_RESERVE=<n>`: an n-th of it, 16 by default):
 //! the budget moves by hundreds of MB while the title runs, and the
 //! driver's own use grows with it. Each time the card stood exactly at its
 //! budget (3840x2160, 12 GB), the kernel logged a mapping the driver could
@@ -76,14 +77,46 @@ fn parse(spec: Option<&str>) -> Mode {
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
 
-/// What the guard aims to stay under: the budget less a sixteenth of it, at
-/// least [`MARGIN_LEAST`].
-pub(crate) fn target(budget: u64) -> u64 {
-    budget.saturating_sub((budget / 16).max(MARGIN_LEAST))
+/// `VICTORY_CARD_GUARD_RESERVE`: the margin between the budget and the
+/// target as a part of the budget, 1/n (16 by default; 2 to 64).
+fn reserve() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let spec = std::env::var("VICTORY_CARD_GUARD_RESERVE").ok();
+        let n = parse_reserve(spec.as_deref());
+        if spec.is_some() {
+            tracing::info!(part = n, "card guard: the target is the budget less 1/part of it (VICTORY_CARD_GUARD_RESERVE)");
+        }
+        n
+    })
 }
 
-/// Whether `used` of `budget` is within a reserve (a sixteenth of the
-/// budget) of the target: idle copies then go as past 92 % of the budget.
+fn parse_reserve(spec: Option<&str>) -> u64 {
+    match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        None => 16,
+        Some(s) => match s.parse::<u64>() {
+            Ok(n) if (2..=64).contains(&n) => n,
+            _ => {
+                tracing::warn!(spec = s, "card guard: VICTORY_CARD_GUARD_RESERVE is not 2 to 64; 16");
+                16
+            }
+        },
+    }
+}
+
+/// What the guard aims to stay under: the budget less an n-th of it
+/// ([`reserve`]), at least [`MARGIN_LEAST`].
+pub(crate) fn target(budget: u64) -> u64 {
+    target_with(budget, reserve())
+}
+
+fn target_with(budget: u64, part: u64) -> u64 {
+    budget.saturating_sub((budget / part).max(MARGIN_LEAST))
+}
+
+/// Whether `used` of `budget` is within a sixteenth of the budget of the
+/// target (whatever the target's own margin): idle copies then go as past
+/// 92 % of the budget.
 pub(crate) fn near(budget: u64, used: u64) -> bool {
     mode() == Mode::On && budget != 0 && used + budget / 16 >= target(budget)
 }
@@ -209,9 +242,20 @@ mod tests {
     #[test]
     fn target_is_a_sixteenth_under_the_budget_at_least_256_mb() {
         let mb = |m: u64| m << 20;
-        assert_eq!(target(mb(10112)), mb(10112) - mb(10112) / 16);
-        assert_eq!(target(mb(2048)), mb(2048) - mb(256));
-        assert_eq!(target(mb(100)), 0);
+        assert_eq!(target_with(mb(10112), 16), mb(10112) - mb(10112) / 16);
+        assert_eq!(target_with(mb(10112), 8), mb(10112) - mb(10112) / 8);
+        assert_eq!(target_with(mb(2048), 16), mb(2048) - mb(256));
+        assert_eq!(target_with(mb(100), 16), 0);
+    }
+
+    #[test]
+    fn reserve_is_16_unless_2_to_64() {
+        assert_eq!(parse_reserve(None), 16);
+        assert_eq!(parse_reserve(Some("")), 16);
+        assert_eq!(parse_reserve(Some(" 8 ")), 8);
+        assert_eq!(parse_reserve(Some("1")), 16);
+        assert_eq!(parse_reserve(Some("65")), 16);
+        assert_eq!(parse_reserve(Some("x")), 16);
     }
 
     #[test]
