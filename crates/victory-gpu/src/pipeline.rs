@@ -1087,6 +1087,8 @@ mod make;
 #[cfg(windows)]
 mod prepared;
 #[cfg(windows)]
+pub use prepared::jobs as prepare_jobs;
+#[cfg(windows)]
 mod variants;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline

@@ -268,11 +268,14 @@ pub(super) fn pipeline(
     Ok(pso)
 }
 
-pub(super) fn jobs() -> usize {
+/// The processes that make the pipelines before the title starts: one per
+/// processor (nothing else runs yet), as many as the free memory holds at
+/// 768 MB each with 8 GB left over.
+pub fn jobs() -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let memory = crate::host::available_physical_ram()
         .map_or(4, |n| (n.saturating_sub(8 << 30) / (768 << 20)) as usize);
-    memory.min(cpus / 2).clamp(1, 10)
+    memory.min(cpus).max(1)
 }
 
 pub(super) fn warm() -> io::Result<()> {

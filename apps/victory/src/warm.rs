@@ -120,8 +120,9 @@ pub fn run(
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // One process per processor, as the free memory allows
+    // (`victory_gpu::pipeline::prepare_jobs`); `--jobs` (WARM_JOBS) sets it.
+    let jobs = jobs.unwrap_or_else(victory_hle::prepare_jobs).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
         keys.len(),
